@@ -25,7 +25,6 @@ var client atomic.Pointer[as.Client]
 var scanpol = as.NewScanPolicy()
 var policy = as.NewPolicy()
 var infoPolicy = as.NewInfoPolicy()
-var cp = as.NewClientPolicy()
 var buf bytes.Buffer
 var backoff = 1.0
 var measureOps []*as.Operation
@@ -87,25 +86,13 @@ func aeroInit() error {
 	} else {
 		asl.Logger.SetLevel(asl.OFF)
 	}
-	// TODO: make these configurable.
-	// cp.ConnectionQueueSize = 20
-	// cp.ConnectionQueueSize = 3
-	// cp.MinConnectionsPerNode = 1
-	// cp.TendInterval = 3
-	cp.IdleTimeout = 55 * time.Second
-	//function to define policies and connect to aerospike.
-	logrus.Info("Connecting to ", config.Service.AerospikeAddr, "...")
-	var c *as.Client
-	var err error
-	if config.Service.Username != "" {
-		cp.User = config.Service.Username
-		if config.Service.Password != "" {
-			cp.Password = config.Service.Password
-		}
-		c, err = as.NewClientWithPolicy(cp, config.Service.AerospikeAddr, config.Service.AerospikePort)
-	} else {
-		c, err = as.NewClient(config.Service.AerospikeAddr, config.Service.AerospikePort)
+	clientPolicy, seed, err := config.Service.connectionPolicy()
+	if err != nil {
+		logrus.Fatal("Invalid Aerospike connection configuration: ", err)
+		return err
 	}
+	logrus.Info("Connecting to ", seed, "...")
+	c, err := as.NewClientWithPolicyAndHost(clientPolicy, seed)
 
 	if err != nil || !c.IsConnected() {
 		logrus.Fatal("Exception while establishing connection:", err)

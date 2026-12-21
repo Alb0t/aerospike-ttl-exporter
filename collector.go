@@ -100,6 +100,11 @@ type serviceConf struct {
 	Verbose       bool   `yaml:"verbose"`
 	Username      string `yaml:"username"`
 	Password      string `yaml:"password"`
+	AuthMode      string `yaml:"authMode"`
+	TLSName       string `yaml:"tlsName"`
+	TLSCAFile     string `yaml:"tlsCAFile"`
+	TLSCertFile   string `yaml:"tlsCertFile"`
+	TLSKeyFile    string `yaml:"tlsKeyFile"`
 	AerospikeAddr string `yaml:"aerospikeAddr"`
 	AerospikePort int    `yaml:"aerospikePort"`
 	// Auto-discovery mode: enumerate namespaces/sets from Aerospike and build
@@ -233,7 +238,6 @@ func setIfPresent[T any](dst, src *T) {
 }
 
 func (c *conf) setConf() {
-	flag.Parse()
 	yamlFile, err := os.ReadFile(*configFile)
 	if err != nil {
 		log.Fatal("Failed to read configfile: ", *configFile)
