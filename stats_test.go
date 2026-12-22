@@ -4,6 +4,10 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
+
+	as "github.com/aerospike/aerospike-client-go/v8"
+	"gopkg.in/yaml.v3"
 )
 
 func TestScanErrMsg(t *testing.T) {
@@ -28,4 +32,32 @@ func TestScanErrMsg(t *testing.T) {
 			t.Errorf("message %q should carry the underlying error", got)
 		}
 	})
+}
+
+func TestMetadataReadPolicy(t *testing.T) {
+	m := staticDefaults()
+	m.PolicyTotalTimeout = "3s"
+	m.PolicySocketTimeout = "150ms"
+	limits, err := m.timeouts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, p := initRecSizeVars(limits)
+	if p.ReadTouchTTLPercent != -1 || p.Expiration != as.TTLDontUpdate || p.TotalTimeout != 3*time.Second || p.SocketTimeout != 150*time.Millisecond || p.SleepBetweenRetries != 334*time.Millisecond {
+		t.Errorf("unexpected metadata policy: %+v", p)
+	}
+}
+
+func TestInvalidTimeouts(t *testing.T) {
+	for _, tc := range []struct{ key, val string }{
+		{"scanTotalTimeout", "invalid"}, {"scanSocketTimeout", "-1s"}, {"policyTotalTimeout", "1x"}, {"policySocketTimeout", "-1m"},
+	} {
+		var o monconfOverride
+		if err := yaml.Unmarshal([]byte(tc.key+": "+tc.val), &o); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := o.resolve(staticDefaults()).timeouts(); err == nil || !strings.Contains(err.Error(), tc.key) {
+			t.Errorf("expected error for %s, got %v", tc.key, err)
+		}
+	}
 }

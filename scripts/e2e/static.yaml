@@ -4,14 +4,9 @@ service:
 monitor:
   - namespace: test
     set: mixed
-    recordCount: -1
     scanPercent: 100
     ttlBuckets: {mode: static, static: [600s, 1800s, 5400s]}
     sizeBuckets: {mode: static, static: [256, 1024]}
     sizeHistogramEnabled: true
     ttlBytesHistogramEnabled: true
     quantileTargets: [0.5]
-    scanTotalTimeout: 10s
-    scanSocketTimeout: 5s
-    policyTotalTimeout: 10s
-    policySocketTimeout: 5s

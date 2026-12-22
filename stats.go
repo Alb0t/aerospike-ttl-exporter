@@ -20,7 +20,6 @@ import (
 // and reconnects after an outage without replacing the shared client.
 var client *as.Client
 var scanpol = as.NewScanPolicy()
-var policy = as.NewPolicy()
 var infoPolicy = as.NewInfoPolicy()
 var buf bytes.Buffer
 var measureOps []*as.Operation
@@ -199,7 +198,7 @@ func runner() {
 		logrus.Debugf("%+v", x)
 	}
 	for _, ovr := range config.Monitor {
-		element := ovr.resolve(monconf{})
+		element := ovr.resolve(staticDefaults())
 		hs, ok := ns_set_to_histSet[nsSetKey(element.Namespace, element.Set)]
 		if !ok {
 			logrus.Warnf("No collectors registered for %s:%s, skipping.", element.Namespace, element.Set)
@@ -254,14 +253,17 @@ func scanOne(element monconf, hs *histSet) {
 }
 
 // this stuff is pretty static. wanted it out of the way.
-func initRecSizeVars() ([]*as.Operation, *as.WritePolicy) {
+func initRecSizeVars(limits timeouts) ([]*as.Operation, *as.WritePolicy) {
 	writePolicy := as.NewWritePolicy(0, 0)
-	writePolicy.Expiration = as.TTLDontUpdate //dont change the TTL of a record. should result in a no-op.
+	// Read-only Operate sends ReadTouchTTLPercent, not Expiration. Opt out
+	// even when the namespace or set refreshes TTLs by default.
+	writePolicy.ReadTouchTTLPercent = -1
+	writePolicy.Expiration = as.TTLDontUpdate
 	writePolicy.MaxRetries = 10
-	writePolicy.SleepBetweenRetries = 334 //334ms.
-	writePolicy.TotalTimeout = 0          //let socket time it out.
+	writePolicy.SleepBetweenRetries = 334 * time.Millisecond
+	writePolicy.TotalTimeout = limits.policyTotal
+	writePolicy.SocketTimeout = limits.policySocket
 
-	// Since the only operations are deemed 'Read Op' this will be a no-op. The writePolicy is demanded by the client driver anyway.
 	operations := []*as.Operation{
 		as.ExpReadOp("recordsize", as.ExpRecordSize(), as.ExpReadFlagDefault),
 	}
@@ -288,15 +290,6 @@ func measureRecordSize(client *as.Client, key *as.Key, operations []*as.Operatio
 	}
 
 	return recordsize, err
-}
-
-// simple function to take a human duration input like 1m20s and return a time.Duration output
-func parseDur(dur string) time.Duration {
-	parsedDur, err := time.ParseDuration(dur)
-	if err != nil {
-		panic(err)
-	}
-	return parsedDur
 }
 
 // scanErrMsg formats a ScanNode error into the updateStats return string ("" on
@@ -384,9 +377,9 @@ func processRecord(rec *as.Result, element monconf, hs *histSet, ttls *ttlRange)
 // applyScanPolicy configures the shared scan/read policies for one set's scan:
 // timeouts, throttle, and the ScanPercent → MaxRecords sampling. Aerospike
 // dropped native ScanPercent, so we approximate it with a record cap.
-func applyScanPolicy(element monconf, localNode *as.Node, namespace, set string) {
-	scanpol.TotalTimeout = parseDur(element.ScanTotalTimeout)
-	scanpol.SocketTimeout = parseDur(element.ScanSocketTimeout)
+func applyScanPolicy(element monconf, limits timeouts, localNode *as.Node, namespace, set string) {
+	scanpol.TotalTimeout = limits.scanTotal
+	scanpol.SocketTimeout = limits.scanSocket
 	scanpol.RecordsPerSecond = element.RecordsPerSecond // 0 => no throttle (ahhh!!)
 	switch {
 	case element.ScanPercent > 0 && element.ScanPercent < 100:
@@ -395,10 +388,8 @@ func applyScanPolicy(element monconf, localNode *as.Node, namespace, set string)
 		logrus.Warn("Setting max records to 0 to scan 100% of data, seems kinda silly so warning you..")
 		scanpol.MaxRecords = 0
 	default:
-		scanpol.MaxRecords = int64(element.Recordcount)
+		scanpol.MaxRecords = int64(max(0, element.Recordcount))
 	}
-	policy.TotalTimeout = parseDur(element.PolicyTotalTimeout)
-	policy.SocketTimeout = parseDur(element.PolicySocketTimeout)
 	// The synthetic null set must count ONLY set-less records. A bare set=""
 	// scan is namespace-wide, so filter server-side to records whose set name
 	// is empty. scanpol is a shared global reused across sets, so clear the
@@ -438,7 +429,11 @@ func updateStats(namespace string, set string, element monconf, hs *histSet) str
 		"namespace": namespace,
 		"set":       set,
 	}).Info("Begin scan/inspection.")
-	applyScanPolicy(element, localNode, namespace, set)
+	limits, err := element.timeouts()
+	if err != nil {
+		return err.Error()
+	}
+	applyScanPolicy(element, limits, localNode, namespace, set)
 
 	recs, err := client.ScanNode(scanpol, localNode, namespace, scanSet(set))
 	var ttls ttlRange
@@ -453,7 +448,7 @@ func updateStats(namespace string, set string, element monconf, hs *histSet) str
 	// metadata read never falls back to the client's default write policy.
 	quantilesNeedSize := hs.quantiles != nil && hs.quantiles.needsSize()
 	if element.TTLBytesHistogramEnabled || element.SizeHistogramEnabled || quantilesNeedSize {
-		measureOps, opPolicy = initRecSizeVars()
+		measureOps, opPolicy = initRecSizeVars(limits)
 	}
 	counts, scanErr := drainScan(recs, element, hs, &ttls)
 	if scanErr != nil {
@@ -496,7 +491,7 @@ func drainScan(recs *as.Recordset, element monconf, hs *histSet, ttls *ttlRange)
 		if expirable {
 			c.exported++
 		}
-		if element.Recordcount != -1 && c.exported >= element.Recordcount {
+		if element.Recordcount > 0 && c.exported >= element.Recordcount {
 			logrus.Debug("Retrieved ", c.exported, " records. Which is >= the limit specified of ", element.Recordcount, ". Will terminate query now.")
 			recs.Close() // close the record set to stop the query
 			break

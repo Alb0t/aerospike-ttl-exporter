@@ -225,14 +225,14 @@ Most operational fields have sensible built-in defaults — see the table below.
 | `frequencySecs` | `300` | 5 minutes |
 | `discoveryIntervalSecs` | `10800` | 3 hours; falls back to `frequencySecs` if set to `<= 0` |
 | `discoveryBucketCount` | `10` | |
-| `scanTotalTimeout` | `5m` | Discovery defaults only |
-| `scanSocketTimeout` | `5m` | Discovery defaults only |
-| `policyTotalTimeout` | `5m` | Discovery defaults only |
-| `policySocketTimeout` | `5m` | Discovery defaults only |
+| `scanTotalTimeout` | `5m` | Static and discovery modes |
+| `scanSocketTimeout` | `5m` | Static and discovery modes |
+| `policyTotalTimeout` | `5m` | Static and discovery modes |
+| `policySocketTimeout` | `5m` | Static and discovery modes |
 | `ttlBuckets.mode` | `auto` | Discovery defaults only |
 | `ttlCountsHistogramEnabled` | `true` | |
 | `quantileTargets` | `[0.20, 0.50, 0.90, 0.99]` | Blanket default for all quantile dimensions |
-| `recordCount` | `-1` (no cap) | In discovery mode, 0 is coerced to -1 |
+| `recordCount` | `-1` (no cap) | 0 also means no cap |
 
 ## Operating modes
 
@@ -383,13 +383,20 @@ level=info msg="Scan complete." namespace=myns set=myset total(records exported)
 
 ## Read-only guarantee
 
-The exporter only **scans** Aerospike — it never writes. Record size is read with a metadata-only `Operate` that carries `TTLDontUpdate`, so even the touched record's TTL/generation is left alone.
+The exporter reads record size with a metadata-only `Operate`. It sets
+`ReadTouchTTLPercent = -1` so even a namespace configured to refresh TTLs
+on reads leaves the expiration unchanged. `TTLDontUpdate` alone applies to
+writes. A read touch can extend a TTL without changing the record generation.
 
-`scripts/gen-stability-test.sh` is the end-to-end proof. It is **hermetic**: spins up an ephemeral enterprise-edition Aerospike in Docker (single-node, no license needed), seeds 10 canary records with a positive TTL, runs the real exporter binary with all histogram types enabled (`expiry_count_hist`, `expiry_bytes_hist`, `size_bytes_hist`), then:
+`just e2e` checks an aged record with server-side read touch enabled at 100%.
+It checks that the exporter leaves the TTL unchanged or decreasing, then
+verifies that the same metadata operation using server defaults resets the TTL.
+
+`scripts/gen-stability-test.sh` separately checks record generations. It spins up an ephemeral enterprise-edition Aerospike in Docker (single-node, no license needed), seeds 10 canary records with a positive TTL, runs the real exporter binary with all histogram types enabled (`expiry_count_hist`, `expiry_bytes_hist`, `size_bytes_hist`), then:
 
 1. Scrapes `/metrics` and asserts every histogram has `>= 10` observations (for `expiry_bytes_hist`, whose `_count` is total bytes, 10 canaries trivially clear this) — the exporter must actually produce histograms for the gen check to be meaningful.
 2. Re-reads `gen` for all 10 canaries. Any change = exporter wrote (FAIL).
-3. Runs a negative control: deliberately writes a canary and confirms the gen comparison detects it, proving the harness can't false-pass.
+3. Runs a negative control: deliberately writes a canary and confirms the gen comparison detects it, confirming that generation changes are detectable.
 
 ## Testing
 

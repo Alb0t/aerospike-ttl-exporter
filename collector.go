@@ -2,10 +2,12 @@ package main
 
 import (
 	"flag"
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/carlescere/scheduler"
 	"github.com/prometheus/client_golang/prometheus"
@@ -199,8 +201,7 @@ type monconfOverride struct {
 
 // resolve produces a concrete monconf by starting from base and overwriting only
 // the fields the user explicitly set (non-nil pointers). Namespace and Set are
-// always taken from the override. In the legacy (non-discovery) path base is the
-// zero monconf, so resolve simply materializes whatever the user configured.
+// always taken from the override. In the legacy (non-discovery) path base supplies static defaults.
 func (o monconfOverride) resolve(base monconf) monconf {
 	m := base
 	m.Namespace = o.Namespace
@@ -247,7 +248,6 @@ func (c *conf) setConf() {
 	if err := dec.Decode(c); err != nil {
 		log.Fatalf("Failed to unmarshal configfile %s: %v (if you see an unknown field, check the Migration section in README.md — countsHistogramEnabled→ttlCountsHistogramEnabled, kbyteHistogramEnabled→ttlBytesHistogramEnabled)", *configFile, err)
 	}
-	c.setDefaults()
 	c.validate()
 }
 
@@ -255,6 +255,40 @@ func setDefault[T comparable](dst *T, val T) {
 	var zero T
 	if *dst == zero {
 		*dst = val
+	}
+}
+
+type timeouts struct {
+	scanTotal, scanSocket, policyTotal, policySocket time.Duration
+}
+
+func (m monconf) timeouts() (timeouts, error) {
+	var result timeouts
+	for _, field := range []struct {
+		name, value string
+		target      *time.Duration
+	}{
+		{"scanTotalTimeout", m.ScanTotalTimeout, &result.scanTotal},
+		{"scanSocketTimeout", m.ScanSocketTimeout, &result.scanSocket},
+		{"policyTotalTimeout", m.PolicyTotalTimeout, &result.policyTotal},
+		{"policySocketTimeout", m.PolicySocketTimeout, &result.policySocket},
+	} {
+		d, err := time.ParseDuration(field.value)
+		if err != nil || d < 0 {
+			return timeouts{}, fmt.Errorf("%s must be a non-negative duration, got %q", field.name, field.value)
+		}
+		*field.target = d
+	}
+	return result, nil
+}
+
+func staticDefaults() monconf {
+	return monconf{
+		Recordcount:         -1,
+		ScanTotalTimeout:    "5m",
+		ScanSocketTimeout:   "5m",
+		PolicyTotalTimeout:  "5m",
+		PolicySocketTimeout: "5m",
 	}
 }
 
@@ -267,10 +301,11 @@ func (c *conf) setDefaults() {
 	setDefault(&s.DiscoveryIntervalSecs, 10800)
 	setDefault(&s.DiscoveryBucketCount, 10)
 	d := &s.DiscoveryDefaults
-	setDefault(&d.ScanTotalTimeout, "5m")
-	setDefault(&d.ScanSocketTimeout, "5m")
-	setDefault(&d.PolicyTotalTimeout, "5m")
-	setDefault(&d.PolicySocketTimeout, "5m")
+	defaults := staticDefaults()
+	setDefault(&d.ScanTotalTimeout, defaults.ScanTotalTimeout)
+	setDefault(&d.ScanSocketTimeout, defaults.ScanSocketTimeout)
+	setDefault(&d.PolicyTotalTimeout, defaults.PolicyTotalTimeout)
+	setDefault(&d.PolicySocketTimeout, defaults.PolicySocketTimeout)
 	setDefault(&d.TTLBuckets.Mode, "auto")
 }
 
@@ -278,16 +313,26 @@ func (c *conf) setDefaults() {
 // the per-set monitor overrides. Bad config is unrecoverable, matching the
 // exporter's existing fail-fast behavior on startup.
 func (c *conf) validate() {
+	c.setDefaults()
+	base := staticDefaults()
+	if c.Service.AutoDiscover {
+		base = c.Service.DiscoveryDefaults
+	}
+	if _, err := c.Service.DiscoveryDefaults.timeouts(); err != nil {
+		log.Fatalf("discoveryDefaults: %v", err)
+	}
+	for _, o := range c.Monitor {
+		m := o.resolve(base)
+		if _, err := m.timeouts(); err != nil {
+			log.Fatalf("monitor entry %s:%s: %v", m.Namespace, m.Set, err)
+		}
+	}
 	// discoveryBucketCount is the bin count fitBuckets divides the fitted range
 	// by; 0 would be a divide-by-zero producing a single degenerate +Inf bucket.
 	if c.Service.AutoDiscover && c.Service.DiscoveryBucketCount <= 0 {
 		log.Fatal("autoDiscover requires discoveryBucketCount > 0")
 	}
-	// Recordcount's zero value (unset) is a degenerate cap: drainScan stops once
-	// exported >= Recordcount, so 0 would terminate every scan after a single
-	// record. In discovery mode the cap comes solely from DiscoveryDefaults, so
-	// coerce an unset value to the -1 "no cap" sentinel instead of silently
-	// scanning one record per set.
+	// Normalize an omitted cap to the documented unlimited sentinel.
 	if c.Service.AutoDiscover && c.Service.DiscoveryDefaults.Recordcount == 0 {
 		c.Service.DiscoveryDefaults.Recordcount = -1
 	}
@@ -305,7 +350,7 @@ func (c *conf) validate() {
 		if c.Monitor[i].SizeBuckets != nil {
 			c.Monitor[i].SizeBuckets.validate("size")
 		}
-		c.Monitor[i].validateSizeHistBuckets(c.Service.DiscoveryDefaults)
+		c.Monitor[i].validateSizeHistBuckets(base)
 		if c.Monitor[i].QuantileTargets != nil {
 			validateQuantileTargets(*c.Monitor[i].QuantileTargets)
 		}
@@ -576,7 +621,7 @@ func startSchedulers() []*scheduler.Job {
 // auto/empty TTL modes are rejected at config-validation time
 // (validateLegacyTTLModes) since this path has no live histogram to fit.
 func buildLegacyHistograms(override monconfOverride) {
-	cfg := override.resolve(monconf{})
+	cfg := override.resolve(staticDefaults())
 	buckets, ttlUnit, modifier, expirable := ttlBucketsFrom(cfg.TTLBuckets, 0, nil, 0, 0, 0, 0)
 	es := effectiveSet{
 		namespace: cfg.Namespace,

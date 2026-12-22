@@ -47,7 +47,9 @@ func put(t *testing.T, c *as.Client, ns, set, key string, ttl uint32, length int
 	k, err := as.NewKey(ns, set, key)
 	check(t, err)
 	check(t, c.Put(as.NewWritePolicy(0, ttl), k, as.BinMap{"v": strings.Repeat("x", length)}))
-	r, err := c.Operate(as.NewWritePolicy(0, as.TTLDontUpdate), k, as.ExpReadOp("bytes", as.ExpRecordSize(), as.ExpReadFlagDefault))
+	w := as.NewWritePolicy(0, as.TTLDontUpdate)
+	w.ReadTouchTTLPercent = -1
+	r, err := c.Operate(w, k, as.ExpReadOp("bytes", as.ExpRecordSize(), as.ExpReadFlagDefault))
 	check(t, err)
 	return float64(r.Bins["bytes"].(int))
 }
@@ -179,6 +181,19 @@ func TestExporter(t *testing.T) {
 	medium := put(t, c, "test", "mixed", "forever", as.TTLDontExpire, 512)
 	put(t, c, "other", "mixed", "only", 7200, 16)
 	t.Run("static", func(t *testing.T) {
+		// A read touch can extend TTL without changing the record generation.
+		// Age the record so even a one-second TTL clock can distinguish a reset.
+		k, err := as.NewKey("test", "mixed", "short")
+		check(t, err)
+		readTTL := func() uint32 {
+			p := as.NewPolicy()
+			p.ReadTouchTTLPercent = -1
+			r, err := c.GetHeader(p, k)
+			check(t, err)
+			return r.Expiration
+		}
+		time.Sleep(3 * time.Second)
+		before := readTTL()
 		stop := start(t, "static.yaml")
 		m := await(t, "first complete scan", func(m snapshot) bool { return m[mixed.key("scan_last_updated")] > 0 })
 		m.absent(t, other, "")
@@ -218,6 +233,16 @@ func TestExporter(t *testing.T) {
 			}
 		}
 		stop(syscall.SIGINT)
+		after := readTTL()
+		if after > before {
+			t.Errorf("exporter extended TTL from %d to %d", before, after)
+		}
+		// Negative control: repeat the same metadata operation with server defaults.
+		_, err = c.Operate(as.NewWritePolicy(0, as.TTLDontUpdate), k, as.ExpReadOp("bytes", as.ExpRecordSize(), as.ExpReadFlagDefault))
+		check(t, err)
+		if touched := readTTL(); touched <= after {
+			t.Fatalf("read-touch control failed: TTL %d -> %d", after, touched)
+		}
 	})
 	if t.Failed() {
 		return

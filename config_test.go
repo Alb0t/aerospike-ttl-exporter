@@ -431,3 +431,18 @@ service:
 		t.Errorf("ttlBuckets.mode overwritten to %q", c.Service.DiscoveryDefaults.TTLBuckets.Mode)
 	}
 }
+
+func TestRejectInvalidMonitorTimeoutAtStartup(t *testing.T) {
+	if os.Getenv("GO_TEST_SUBPROCESS") == "1" {
+		var c conf
+		if err := yaml.Unmarshal([]byte("service: {autoDiscover: true}\nmonitor: [{namespace: test, set: foo, policySocketTimeout: broken}]"), &c); err != nil {
+			t.Fatal(err)
+		}
+		c.validate()
+		return
+	}
+	out, failed := runSubprocessTest(t, t.Name())
+	if !failed || !strings.Contains(out, "monitor entry test:foo: policySocketTimeout") {
+		t.Fatalf("expected startup rejection with monitor and field, got %s", out)
+	}
+}
