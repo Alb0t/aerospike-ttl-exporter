@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -442,4 +444,81 @@ func TestParseTTLHistogram(t *testing.T) {
 			t.Fatal("expected error for missing buckets")
 		}
 	})
+}
+
+func TestDiscoveryRetry(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	attempts := 0
+	retryDiscovery(ctx, time.Millisecond, 2*time.Millisecond, func(context.Context) bool {
+		attempts++
+		return attempts == 3
+	})
+	if attempts != 3 {
+		t.Fatalf("attempts %d", attempts)
+	}
+	cancel()
+	retryDiscovery(ctx, time.Second, time.Second, func(context.Context) bool { t.Fatal("retried after cancellation"); return false })
+}
+
+func TestInvalidLiveHistogram(t *testing.T) {
+	for _, raw := range []string{"bucket-width=0:buckets=0,1", "bucket-width=1:buckets=-1"} {
+		if _, _, err := parseTTLHistogram(raw); err == nil {
+			t.Errorf("accepted %q", raw)
+		}
+	}
+}
+
+func TestSetlessDiscovery(t *testing.T) {
+	// These independently read counters imply zero setless records, even
+	// though a concurrent insert may have made the estimate obsolete.
+	n := infoStub{"namespace/ns": "objects=10", "sets/ns": "set=a:objects=10;", "sets/ns/a": "objects=10"}
+	for _, tc := range []struct {
+		name            string
+		previous, found bool
+		err             error
+		want            bool
+	}{
+		{"false zero on first pass", false, true, nil, true},
+		{"named records only", false, false, nil, false},
+		{"timeout preserves existing", true, false, context.DeadlineExceeded, true},
+		{"timeout creates nothing", false, false, context.DeadlineExceeded, false},
+		{"last record gone", true, false, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := exporter{registry: newHistRegistry(prometheus.NewRegistry())}
+			e.config.Service.DiscoveryDefaults.TTLBuckets = bucketConfig{Mode: "static", Static: []string{"60s"}}
+			if tc.previous {
+				e.registry.reconcile([]effectiveSet{{namespace: "ns", set: NullSet}})
+			}
+			calls := 0
+			sets, err := e.discoverNamespaceSets(t.Context(), n, "ns", 0, func() (bool, error) {
+				calls++
+				return tc.found, tc.err
+			})
+			want := []string{"a"}
+			if tc.want {
+				want = append(want, NullSet)
+			}
+			var got []string
+			for _, set := range sets {
+				got = append(got, set.set)
+			}
+			if err != nil || calls != 1 || !reflect.DeepEqual(got, want) {
+				t.Fatalf("sets=%v want=%v probes=%d err=%v", got, want, calls, err)
+			}
+		})
+	}
+}
+
+func TestOutlierInclusiveMinimum(t *testing.T) {
+	for _, tc := range []struct {
+		pct  float64
+		want bool
+	}{{0, true}, {50, true}, {50.1, false}} {
+		lo, hi, ok := populatedRangeSec(30, []int64{0, 5, 5, 0}, tc.pct)
+		if ok != tc.want || ok && (lo != 30 || hi != 90) {
+			t.Errorf("threshold %v: [%d,%d) populated=%t", tc.pct, lo, hi, ok)
+		}
+	}
 }

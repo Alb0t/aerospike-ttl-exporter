@@ -3,8 +3,7 @@ package main
 import (
 	"math"
 	"sort"
-	"sync"
-	"time"
+	"sync/atomic"
 
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -38,31 +37,24 @@ var quantileRefreshTS = prometheus.NewGaugeVec(
 	[]string{"namespace", "set"},
 )
 
-// quantileCollector accumulates raw observations during a scan and, once
-// finalized, exposes exact quantile summaries. Double-buffered: scrapes
-// return the previous completed run while the current scan accumulates.
-// Each dimension (TTL, size, TTL-weighted-by-bytes) is independently optional
-// via its target slice: a nil slice means that dimension is disabled.
+// quantileCollector retains only completed summaries. A scrape loads all
+// dimensions together even if a scan finishes while the scrape is running.
 type quantileCollector struct {
-	mu        sync.Mutex
-	namespace string
-	set       string
+	live                  atomic.Pointer[quantileSnapshot]
+	namespace, set        string
+	targets               quantileDimTargets
+	ttlD, sizeD, ttlSizeD *prometheus.Desc
+}
 
-	stagingTTL     []float64
-	stagingSize    []float64
-	stagingTTLSize []weightedObs
+type quantileSnapshot struct {
+	ttl, size, ttlSize *quantileResult
+}
 
-	liveTTL     *quantileResult
-	liveSize    *quantileResult
-	liveTTLSize *quantileResult
-
-	ttlUnit        string
-	ttlTargets     []float64
-	sizeTargets    []float64
-	ttlSizeTargets []float64
-	ttlD           *prometheus.Desc
-	sizeD          *prometheus.Desc
-	ttlSizeD       *prometheus.Desc
+// One scan owns all raw observations. No published result references them.
+type quantileSamples struct {
+	targets   quantileDimTargets
+	ttl, size []float64
+	ttlSize   []weightedObs
 }
 
 type quantileResult struct {
@@ -91,12 +83,9 @@ func (d quantileDimTargets) anyEnabled() bool {
 
 func newQuantileCollector(namespace, set, ttlUnit string, dims quantileDimTargets) *quantileCollector {
 	qc := &quantileCollector{
-		namespace:      namespace,
-		set:            set,
-		ttlUnit:        ttlUnit,
-		ttlTargets:     dims.ttl,
-		sizeTargets:    dims.size,
-		ttlSizeTargets: dims.ttlSize,
+		namespace: namespace,
+		set:       set,
+		targets:   dims,
 	}
 	if len(dims.ttl) > 0 {
 		qc.ttlD = prometheus.NewDesc(
@@ -125,50 +114,46 @@ func newQuantileCollector(namespace, set, ttlUnit string, dims quantileDimTarget
 	return qc
 }
 
-func (q *quantileCollector) reset() {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	q.stagingTTL = q.stagingTTL[:0]
-	q.stagingSize = q.stagingSize[:0]
-	q.stagingTTLSize = q.stagingTTLSize[:0]
+func (q *quantileCollector) samples() quantileSamples {
+	if q == nil {
+		return quantileSamples{}
+	}
+	return quantileSamples{targets: q.targets}
 }
 
-func (q *quantileCollector) observeTTL(v float64) {
-	if len(q.ttlTargets) > 0 {
-		q.stagingTTL = append(q.stagingTTL, v)
+func (s *quantileSamples) observeTTL(v float64) {
+	if len(s.targets.ttl) > 0 {
+		s.ttl = append(s.ttl, v)
 	}
 }
 
-func (q *quantileCollector) observeSize(v float64) {
-	if len(q.sizeTargets) > 0 {
-		q.stagingSize = append(q.stagingSize, v)
+func (s *quantileSamples) observeSize(v float64) {
+	if len(s.targets.size) > 0 {
+		s.size = append(s.size, v)
 	}
 }
 
-func (q *quantileCollector) observeTTLWithSize(ttl, size float64) {
-	if len(q.ttlSizeTargets) > 0 {
-		q.stagingTTLSize = append(q.stagingTTLSize, weightedObs{value: ttl, weight: size})
+func (s *quantileSamples) observeTTLWithSize(ttl, size float64) {
+	if len(s.targets.ttlSize) > 0 {
+		s.ttlSize = append(s.ttlSize, weightedObs{value: ttl, weight: size})
 	}
 }
 
-// needsSize returns true when any enabled dimension requires record size reads.
 func (q *quantileCollector) needsSize() bool {
-	return len(q.sizeTargets) > 0 || len(q.ttlSizeTargets) > 0
+	return len(q.targets.size) > 0 || len(q.targets.ttlSize) > 0
 }
 
-func (q *quantileCollector) finalize() {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if len(q.ttlTargets) > 0 {
-		q.liveTTL = computeQuantiles(q.stagingTTL, q.ttlTargets)
+func (s *quantileSamples) compute() *quantileSnapshot {
+	return &quantileSnapshot{
+		ttl:     computeQuantiles(s.ttl, s.targets.ttl),
+		size:    computeQuantiles(s.size, s.targets.size),
+		ttlSize: computeWeightedQuantiles(s.ttlSize, s.targets.ttlSize),
 	}
-	if len(q.sizeTargets) > 0 {
-		q.liveSize = computeQuantiles(q.stagingSize, q.sizeTargets)
-	}
-	if len(q.ttlSizeTargets) > 0 {
-		q.liveTTLSize = computeWeightedQuantiles(q.stagingTTLSize, q.ttlSizeTargets)
-	}
-	quantileRefreshTS.WithLabelValues(q.namespace, q.set).Set(float64(time.Now().Unix()))
+}
+
+func (q *quantileCollector) publish(snapshot *quantileSnapshot) {
+	q.live.Store(snapshot)
+	quantileRefreshTS.WithLabelValues(q.namespace, q.set).SetToCurrentTime()
 }
 
 func computeQuantiles(data []float64, targets []float64) *quantileResult {
@@ -242,33 +227,21 @@ func (q *quantileCollector) Describe(ch chan<- *prometheus.Desc) {
 }
 
 func (q *quantileCollector) Collect(ch chan<- prometheus.Metric) {
-	q.mu.Lock()
-	liveTTL := q.liveTTL
-	liveSize := q.liveSize
-	liveTTLSize := q.liveTTLSize
-	q.mu.Unlock()
-
-	if liveTTL != nil && q.ttlD != nil {
-		ch <- summaryMetric(q.ttlD, liveTTL, q.ttlTargets)
+	snapshot := q.live.Load()
+	if snapshot == nil {
+		return
 	}
-	if liveSize != nil && q.sizeD != nil {
-		ch <- summaryMetric(q.sizeD, liveSize, q.sizeTargets)
+	if snapshot.ttl != nil {
+		ch <- summaryMetric(q.ttlD, snapshot.ttl)
 	}
-	if liveTTLSize != nil && q.ttlSizeD != nil {
-		ch <- summaryMetric(q.ttlSizeD, liveTTLSize, q.ttlSizeTargets)
+	if snapshot.size != nil {
+		ch <- summaryMetric(q.sizeD, snapshot.size)
+	}
+	if snapshot.ttlSize != nil {
+		ch <- summaryMetric(q.ttlSizeD, snapshot.ttlSize)
 	}
 }
 
-func summaryMetric(desc *prometheus.Desc, r *quantileResult, targets []float64) prometheus.Metric {
-	qv := make(map[float64]float64, len(targets))
-	for _, qt := range targets {
-		if v, ok := r.quantiles[qt]; ok {
-			qv[qt] = v
-		}
-	}
-	m, err := prometheus.NewConstSummary(desc, r.count, r.sum, qv)
-	if err != nil {
-		panic(err)
-	}
-	return m
+func summaryMetric(desc *prometheus.Desc, r *quantileResult) prometheus.Metric {
+	return prometheus.MustNewConstSummary(desc, r.count, r.sum, r.quantiles)
 }

@@ -125,7 +125,9 @@ bytes), `size_bytes_*` (record size):
 
 **`expiry_count_*` vs `expiry_bytes_*`:** same TTL distribution, different weighting. `expiry_count_quantiles{quantile="0.5"}` is the TTL below which half the **records** sit; `expiry_bytes_quantiles{quantile="0.5"}` is the TTL below which half the **bytes** sit. They diverge whenever record size correlates with age — e.g. if large records are rewritten (re-TTL'd) more often, the byte-weighted p50 sits higher than the count-weighted p50. Use count for "how many records expire", bytes for capacity questions ("how much space frees up", evict-void-time forecasting).
 
-Quantile summaries are computed from the full scan dataset — not streaming estimates — so they are exact for the sampled records. They are **double-buffered**: partial or failed scans never export; the prior successful run's values persist until the next run completes. By default p20/p50/p90/p99 are emitted for all three dimensions.
+Quantiles are exact for the sampled records. Scrapes continue serving the last successful summaries while the next scan runs and sorts its samples. Failed scans leave those summaries intact. By default the exporter publishes p20/p50/p90/p99 for all three dimensions.
+
+Raw samples belong to a single active scan. When all dimensions are enabled, budget 32 bytes of sample data per expiring record plus slice growth and garbage collection overhead. Completed sets retain only summary results. Use `recordCount` to cap memory on large sets, or disable unused dimensions.
 
 Each dimension can be configured independently via `ttlCountsQuantileTargets`, `sizeQuantileTargets`, and `ttlBytesQuantileTargets`. The blanket `quantileTargets` sets the default for any dimension without its own list. Set a per-dimension list to `[]` to disable that dimension, or `quantileTargets: []` to disable all three at once.
 
@@ -135,8 +137,8 @@ Each dimension can be configured independently via `ttlCountsQuantileTargets`, `
 |--------|--------|-------------|
 | `scan_time_seconds` | `namespace`, `set` | Wall-clock seconds the most recent scan took. |
 | `scan_last_updated` | `namespace`, `set` | Unix epoch when the most recent scan finished. |
-| `min_ttl_seconds` | `namespace`, `set` | Lowest record TTL (seconds) observed in the most recent scan. Non-expirable records excluded. |
-| `max_ttl_seconds` | `namespace`, `set` | Highest record TTL (seconds) observed in the most recent scan. Non-expirable records excluded. |
+| `min_ttl_seconds` | `namespace`, `set` | Lowest record TTL (seconds) observed in the most recent scan. Absent when the last successful scan found no expirable records. |
+| `max_ttl_seconds` | `namespace`, `set` | Highest record TTL (seconds) observed in the most recent scan. Absent when the last successful scan found no expirable records. |
 
 ### Per-namespace gauges
 
@@ -223,16 +225,16 @@ Most operational fields have sensible built-in defaults — see the table below.
 | `aerospikeAddr` | `127.0.0.1` | |
 | `aerospikePort` | `3000` | |
 | `frequencySecs` | `300` | 5 minutes |
-| `discoveryIntervalSecs` | `10800` | 3 hours; falls back to `frequencySecs` if set to `<= 0` |
+| `discoveryIntervalSecs` | `10800` | 3 hours by default |
 | `discoveryBucketCount` | `10` | |
-| `scanTotalTimeout` | `5m` | Discovery defaults only |
-| `scanSocketTimeout` | `5m` | Discovery defaults only |
-| `policyTotalTimeout` | `5m` | Discovery defaults only |
-| `policySocketTimeout` | `5m` | Discovery defaults only |
+| `scanTotalTimeout` | `5m` | Static and discovery modes |
+| `scanSocketTimeout` | `5m` | Static and discovery modes |
+| `policyTotalTimeout` | `5m` | Static and discovery modes |
+| `policySocketTimeout` | `5m` | Static and discovery modes |
 | `ttlBuckets.mode` | `auto` | Discovery defaults only |
 | `ttlCountsHistogramEnabled` | `true` | |
 | `quantileTargets` | `[0.20, 0.50, 0.90, 0.99]` | Blanket default for all quantile dimensions |
-| `recordCount` | `-1` (no cap) | In discovery mode, 0 is coerced to -1 |
+| `recordCount` | `-1` (no cap) | 0 also means no cap |
 
 ## Operating modes
 
@@ -247,15 +249,17 @@ The exporter asks Aerospike which namespaces and sets exist, reads each set's TT
 **How it works:**
 
 1. Enumerates namespaces (`namespaces` info command) and the sets in each (`sets/<ns>`).
-2. For each namespace, checks for set-less records (the "null set") by comparing namespace total objects to the sum of per-set objects. If set-less records exist, a synthetic null-set entry is added (scanned with a server-side filter to count only set-less records).
-3. Reads each namespace's `default-ttl` and each set's TTL histogram (`histogram:namespace=<ns>;set=<set>;type=ttl`).
+2. On every pass, checks each namespace for setless records with a filtered metadata scan. It requests at most one match and times out after one second. Object counts are used only for sampling because concurrent writes can make them inconsistent.
+3. Reads each namespace's `default-ttl` and, only for automatically fitted buckets, the set's TTL histogram (`histogram:namespace=<ns>;set=<set>;type=ttl`).
 4. Fits histogram buckets to the observed min/max populated TTL (buckets holding less than `discoveryOutlierPct` percent of the set's records are ignored as outlier noise). `discoveryBucketCount` sets the number of bins; `n+1` edges span `[minTTL, maxTTL]` inclusive so the densest top TTLs land in a real bucket, not `+Inf`. Spacing is **linear** by default; set `ttlBuckets.scale: exponential` (auto mode only) for geometric spacing when TTLs are heavily skewed.
 5. `discoveryRangePaddingPct` extends each fitted top edge by that percentage. Aerospike's TTL histogram rescales dynamically, so between discovery passes the live max TTL can drift above the observed max and spill into `+Inf`; padding leaves headroom. Pair with a short `discoveryIntervalSecs` to re-fit before drift grows large.
 6. Picks the display unit from the magnitude of the observed max TTL: `>2d → days`, `>2h → hours`, else `seconds`, then **quantizes** the fitted range to whole display units. Sub-unit drift between passes leaves the edges byte-identical, so the collector signature is unchanged and no resetting rebuild happens.
 
-**Scheduling:** Discovery runs on its own interval (`discoveryIntervalSecs`, defaults to `frequencySecs`) independent of the scan cadence. It runs once synchronously at startup so metrics are populated before the first scan, then periodically. Only unregisters/re-registers collectors when the computed bucket signature actually changes — no churn when the distribution is stable.
+**Scheduling:** Discovery runs on its own interval (`discoveryIntervalSecs`, defaults to three hours) independent of the scan cadence. It runs once synchronously at startup so metrics are populated before the first scan, then periodically. Only unregisters/re-registers collectors when the computed bucket signature actually changes — no churn when the distribution is stable.
 
-**Resilience:** Each info command retries with exponential backoff (500ms → 4s) for up to 30 seconds. If any call fails after the retry window, the entire discovery pass is skipped and the previous registry is kept — a transient blip won't prune healthy sets. Exception: the object-count reads behind the null-set check don't retry; if one fails, only the null set is skipped for that pass (re-evaluated next pass).
+**Resilience:** Each info command retries with exponential backoff (500ms → 4s) for up to 30 seconds. If any call fails after the retry window, the entire discovery pass is skipped and the previous registry is kept — a transient blip won't prune healthy sets. A missing response key triggers a retry. An explicitly empty set listing is valid. A failed probe preserves previous membership and allows named sets to proceed. Incomplete passes retry after one second with exponential backoff capped at the smaller of 30 seconds and the discovery interval. The initial scan starts after the first successful pass.
+
+Use `NULLSET` to select setless records. A static monitor with YAML `set: null` scans the whole namespace.
 
 **Pruning:** Sets that no longer exist on the Aerospike node are dropped from the registry, and their gauge series (`min_ttl_seconds`, `max_ttl_seconds`, `scan_time_seconds`, `scan_last_updated`) are deleted. The per-namespace `default_ttl_seconds` gauge is deleted once no sets survive in that namespace.
 
@@ -305,11 +309,14 @@ sizeBuckets:
 
 Config is validated on load. Fatal startup errors for:
 
-- `discoveryBucketCount <= 0` when `autoDiscover: true`
+- Duplicate monitor entries for the same namespace and set
+- Negative discovery bucket counts or padding, or outlier percentages outside 0–100
+- Non-finite, negative, duplicate or descending bucket boundaries
+- Invalid scan percentages (allowed values are -1 or 0–100), record caps below -1, or rates outside the nonnegative signed 32-bit range
 - `mode: auto` on `sizeBuckets`
 - `mode: static` with empty list
 - `mode: linear` missing `start`, `width`, or `count <= 0`
-- `mode: exponential` with `min <= 0`, `max <= min`, or `count <= 0`
+- `mode: exponential` with `min <= 0`, `max <= min`, or `count < 2`
 - `sizeHistogramEnabled: true` without a `sizeBuckets` mode
 - `autoDiscover: false` with any `monitor:` entry missing an explicit `ttlBuckets` mode (or using `auto`/empty)
 - `quantileTargets`, `ttlCountsQuantileTargets`, `sizeQuantileTargets`, or `ttlBytesQuantileTargets` with values outside `(0, 1)`
@@ -352,9 +359,9 @@ Each entry targets one namespace/set. In auto-discovery mode they act as per-set
 |-----|------|-------------|
 | `namespace` | string | Aerospike namespace. |
 | `set` | string | Set name. Use `null` for namespace-level scan (all records including null set). |
-| `recordCount` | int | Stop scanning after this many exported records. `-1` = no cap. |
-| `scanPercent` | float | Percentage of data to scan (approximated via `MaxRecords`). `0` or `-1` = disabled. Works alongside `recordCount`; scan stops at whichever limit is reached first. |
-| `reportCount` | int | Log progress every N exported records (when `verbose: true`). |
+| `recordCount` | int | Limit records inspected per scan, including permanent records. `-1` or `0` = no cap. |
+| `scanPercent` | float | Percentage of local primary records to scan. `0` or `-1` disables sampling. The smaller of the sample and `recordCount` limits both the SDK request and client processing. |
+| `reportCount` | int | Log progress every N inspected records (when `verbose: true`). |
 | `scanTotalTimeout` | string | Go duration (e.g. `20m`, `1h30s`). Total scan timeout. |
 | `scanSocketTimeout` | string | Per-socket timeout. |
 | `policyTotalTimeout` | string | Policy total timeout (for metadata reads). |
@@ -370,6 +377,13 @@ Each entry targets one namespace/set. In auto-discovery mode they act as per-set
 | `sizeQuantileTargets` | []float64 | Quantile targets for record-size summaries. Overrides `quantileTargets` for this dimension. Set to `[]` to disable. |
 | `ttlBytesQuantileTargets` | []float64 | Quantile targets for TTL-weighted-by-bytes summaries. Overrides `quantileTargets` for this dimension. Set to `[]` to disable. |
 
+Percentage sampling estimates a set's local primary records by dividing local
+objects by the effective replication factor. For setless records, it subtracts
+named-set objects first. A static whole-namespace scan uses the primary count
+directly. Fractional sample sizes round down with a minimum of one. Missing
+or inconsistent counters fail that scan. Estimates can vary with partition
+ownership and concurrent updates.
+
 ## Debug logging
 
 When `verbose: true`, the exporter logs each set's resolved config and scan lifecycle. In auto-discovery mode it also logs the fitted buckets per set:
@@ -383,22 +397,90 @@ level=info msg="Scan complete." namespace=myns set=myset total(records exported)
 
 ## Read-only guarantee
 
-The exporter only **scans** Aerospike — it never writes. Record size is read with a metadata-only `Operate` that carries `TTLDontUpdate`, so even the touched record's TTL/generation is left alone.
+The exporter reads record size with a metadata-only `Operate`. It sets
+`ReadTouchTTLPercent = -1` so even a namespace configured to refresh TTLs
+on reads leaves the expiration unchanged. `TTLDontUpdate` alone applies to
+writes. A read touch can extend a TTL without changing the record generation.
 
-`scripts/gen-stability-test.sh` is the end-to-end proof. It is **hermetic**: spins up an ephemeral enterprise-edition Aerospike in Docker (single-node, no license needed), seeds 10 canary records with a positive TTL, runs the real exporter binary with all histogram types enabled (`expiry_count_hist`, `expiry_bytes_hist`, `size_bytes_hist`), then:
+`just e2e` checks an aged record with server-side read touch enabled at 100%.
+It checks that the exporter leaves the TTL unchanged or decreasing, then
+verifies that the same metadata operation using server defaults resets the TTL.
+
+The final step of `just e2e` runs `scripts/gen-stability-test.sh` to check record generations. It spins up an ephemeral enterprise-edition Aerospike in Docker (single-node, no license needed), seeds 10 canary records with a positive TTL, runs the real exporter binary with all histogram types enabled (`expiry_count_hist`, `expiry_bytes_hist`, `size_bytes_hist`), then:
 
 1. Scrapes `/metrics` and asserts every histogram has `>= 10` observations (for `expiry_bytes_hist`, whose `_count` is total bytes, 10 canaries trivially clear this) — the exporter must actually produce histograms for the gen check to be meaningful.
 2. Re-reads `gen` for all 10 canaries. Any change = exporter wrote (FAIL).
-3. Runs a negative control: deliberately writes a canary and confirms the gen comparison detects it, proving the harness can't false-pass.
+3. Runs a negative control: deliberately writes a canary and confirms the gen comparison detects it, confirming that generation changes are detectable.
 
 ## Testing
 
 ```bash
 just test        # unit tests: bucket resolvers, gauges, discovery, config decode
-just gen-check   # e2e read-only proof (hermetic; needs docker + go on PATH)
+just e2e         # metrics, discovery, recovery, PKI, clustering and read-only checks (requires curl)
+just stress      # load, scrape latency, active shutdown and metadata timeout
+just coverage    # unit and live suites with combined statement coverage
 ```
 
-`just test` runs `go test ./...`. `just gen-check` runs the read-only safety test — it spins up a throwaway Aerospike in Docker and tears it down. Both need `docker` + `go` on PATH.
+All recipes run Go in Docker and share module and build caches in Docker volumes.
+`just test` checks formatting and runs the unit tests. The integration recipes create
+disposable Aerospike instances and remove them on exit.
+
+`just e2e` checks histogram buckets, byte weighting, medians, TTL gauges and
+non-expiring records against the first complete static scan. Discovery tests
+cover two namespaces, per-set overrides, disabled metrics, live set creation and removal of the last setless record.
+The Docker harness builds the exporter with the Go race detector and an
+E2E-only logging hook. It pauses a scan after ten records to remove the last
+setless records during discovery, then interrupts another active scan with
+a cold database restart that clears the old set metadata. The test checks that the
+same exporter keeps serving the last successful results during the outage,
+drops vanished sets and scans new records after recovery. It also checks clean
+shutdown on SIGINT and SIGTERM.
+
+The second part of `just e2e` runs `bash scripts/e2e/parity.sh`. It generates
+short-lived certificates inside Docker, scans an Enterprise server as a read-only
+PKI user and verifies rejection of a CA-signed identity with no database account.
+A two-node Community Edition cluster checks local-node selection from a remote
+seed, 25% sampling, record caps, throttling and scan timeout behavior. Replication
+factor one makes each node's records distinct. A second namespace uses replication factor two to exercise combined caps, permanent records, tiny samples and setless estimates. The script removes its temporary
+network, certificates and containers on exit.
+
+### Coverage
+
+`just coverage` runs the unit tests and all live suites once, including stress
+and generation checks. It requires Docker and curl. The live tests instrument
+the exporter processes and keep the race detector on for the race-enabled
+scenarios. Go counts each production statement once in the combined result,
+even when multiple suites exercise it. The E2E-only scan barrier is excluded.
+
+Open `coverage/index.html` for a source-level report. The ignored directory
+also contains Go profiles `unit.out`, `live.out` and `combined.out`. CI runs
+the same script, uploads the profiles and HTML as the `exporter-coverage`
+artifact, and requires at least 90% combined statement coverage before release.
+The threshold uses exact counts before rounding.
+
+### Load and timeout tests
+
+`just stress` runs in disposable Linux containers. It seeds 100,000 expiring
+records with varying sizes and TTLs, then checks three complete scans with all
+histograms and exact p50/p99 summaries enabled. During scanning, the test
+sends four concurrent requests to `/metrics`, decodes the responses and
+waits 50 ms between batches.
+It requires at least 30 scrapes, p99 at most 500 ms and exporter peak resident
+memory at most 128 MiB (Linux `VmHWM`, excluding the server and test process).
+These are regression limits for this fixture. Larger sets still need explicit
+sampling or record caps to bound exact quantile memory.
+
+Use `just stress` for load measurements with an ordinary exporter build.
+Coverage instrumentation adds overhead. Results depend on host load and
+Docker resources.
+
+The race-enabled phase verifies SIGTERM with a full result queue. On another
+scan it pauses the database container while the consumer is blocked, then
+releases the consumer so a metadata read hits its 700 ms total timeout. The
+scan deadline is 30 seconds. The test checks for failure without publishing
+a success timestamp or summary and verifies recovery after unpausing. The
+multi-node suite separately exercises a 700 ms scan deadline with a 20 second
+socket timeout. CI runs both suites.
 
 ### Other `just` recipes
 
@@ -408,12 +490,12 @@ just deploy <hostname>        # build, scp, and run on a remote host
 just run-remote <hostname>    # run locally against a remote Aerospike node
 ```
 
-Set `AS_USER`/`AS_PASS` env vars to override Aerospike credentials for `deploy` and `run-remote`.
+Both `deploy` and `run-remote` read `testconf.yaml`. Docker publishes the configured metrics port on localhost for `run-remote`. Set `AS_USER`/`AS_PASS` env vars to override Aerospike credentials for `deploy` and `run-remote`.
 
 ## Publishing a release
 
-Every push to `master`, including a pull request merge, runs the Go tests.
-If they pass, the workflow increments the highest stable tag's patch version
+Pull requests and pushes to `master` run unit tests, functional E2E, load and generation checks.
+After all checks pass on a push to `master`, the workflow increments the highest stable tag's patch version
 (for example, `v5.4.0` becomes `v5.4.1`) and tags the pushed commit.
 If publication fails, rerun the failed workflow to reuse that tag.
 
@@ -450,4 +532,4 @@ error rather than silently doing nothing.
 
 ## Graceful shutdown
 
-The exporter handles `SIGINT`/`SIGTERM`: stops scheduler jobs, drains the HTTP server (5s timeout), and exits cleanly.
+On `SIGINT` or `SIGTERM`, the exporter cancels scan and discovery work, drains HTTP requests and closes the Aerospike client. Shutdown has a five-second grace period. If a blocking SDK call outlasts that period, the process exits with an error.

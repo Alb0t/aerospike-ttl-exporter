@@ -96,3 +96,20 @@ func TestConnectionPolicyPKI(t *testing.T) {
 		t.Fatal("expected certificate authentication and server verification")
 	}
 }
+
+func TestInvalidConnectionSettings(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing.pem")
+	for _, tc := range []struct {
+		cfg serviceConf
+		msg string
+	}{
+		{serviceConf{TLSName: "db"}, "TLS settings require"},
+		{serviceConf{AuthMode: "invalid"}, "unsupported"},
+		{serviceConf{AuthMode: "pki", TLSName: "db", TLSCAFile: missing, TLSCertFile: missing, TLSKeyFile: missing, AerospikePort: 65536}, "valid Aerospike TLS service port"},
+		{serviceConf{AuthMode: "pki", TLSName: "db", TLSCAFile: missing, TLSCertFile: missing, TLSKeyFile: missing, AerospikePort: 4333}, "read tlsCAFile"},
+	} {
+		if _, _, err := tc.cfg.connectionPolicy(); err == nil || !strings.Contains(err.Error(), tc.msg) {
+			t.Errorf("want %q, got %v", tc.msg, err)
+		}
+	}
+}

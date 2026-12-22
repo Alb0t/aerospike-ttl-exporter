@@ -63,10 +63,13 @@ aerospike_ttl_max_ttl_seconds{namespace="ns1",set="foo"} 900
 	}
 }
 
-func TestTTLRangeNoRecordsLeavesGaugesUntouched(t *testing.T) {
+func TestTTLRangeNoRecordsClearsPreviouslyPublishedGauges(t *testing.T) {
 	minTTLGauge.Reset()
 	maxTTLGauge.Reset()
 
+	previous := ttlRange{}
+	previous.observe(100)
+	previous.publish("ns1", "empty")
 	var r ttlRange // nothing observed
 	r.publish("ns1", "empty")
 

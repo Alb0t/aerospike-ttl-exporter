@@ -1,0 +1,12 @@
+service:
+  skipNodeCheck: true
+  frequencySecs: 60
+monitor:
+  - namespace: test
+    set: mixed
+    scanPercent: 100
+    ttlBuckets: {mode: static, static: [600s, 1800s, 5400s]}
+    sizeBuckets: {mode: static, static: [256, 1024]}
+    sizeHistogramEnabled: true
+    ttlBytesHistogramEnabled: true
+    quantileTargets: [0.5]

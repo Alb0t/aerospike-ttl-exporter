@@ -9,3 +9,4 @@ aerospike-ttl-exporter
 aerospike-ttl-exporter-*
 testconf.yaml
 __debug_bin*
+/coverage/

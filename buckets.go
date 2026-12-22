@@ -1,8 +1,11 @@
 package main
 
 import (
+	"fmt"
 	"github.com/prometheus/client_golang/prometheus"
-	logrus "github.com/sirupsen/logrus"
+	"math"
+	"strconv"
+	"strings"
 )
 
 // buckets.go resolves histogram bucket boundaries from config. It is shared by
@@ -33,21 +36,19 @@ func pickUnit(maxSec int) (unit string, modifier int) {
 
 // populatedRangeSec returns the seconds-range [minSec, maxSec) spanned by the
 // populated buckets of an Aerospike ttl histogram, given the per-bucket width.
-// ok is false when no bucket holds any records above the threshold.
+// ok is false when no bucket holds any records at or above the threshold.
 // outlierPct (0–100) sets the minimum percentage of total records a bucket must
 // hold to count as populated; buckets below this are treated as outlier noise.
 func populatedRangeSec(bucketWidthSec int, buckets []int64, outlierPct float64) (minSec, maxSec int, ok bool) {
-	var minCount int64
+	var total float64
 	if outlierPct > 0 {
-		var total int64
 		for _, c := range buckets {
-			total += c
+			total += float64(c)
 		}
-		minCount = int64(float64(total) * outlierPct / 100)
 	}
 	first, last := -1, -1
 	for i, c := range buckets {
-		if c <= minCount {
+		if c == 0 || 100*float64(c) < total*outlierPct {
 			continue
 		}
 		if first == -1 {
@@ -131,51 +132,90 @@ func fitBuckets(bucketWidthSec int, buckets []int64, defaultTTL, n, paddingPct i
 	return linearOrExp(scale, start, width, top, loFloor, n), unit, modifier, true
 }
 
-// bucketsFromMode resolves the static/linear/exponential bucketConfig modes
-// into boundaries, using parse to turn the config's value strings into floats
-// (parseTimeValues-derived for TTL buckets, parseFloats for size buckets). Any
-// other mode returns nil; the caller decides whether that means auto-fit (TTL)
-// or a config error (size).
-func bucketsFromMode(b bucketConfig, parse func([]string) []float64) []float64 {
+func (b bucketConfig) automatic() bool { return b.Mode == "" || b.Mode == "auto" }
+
+// Resolve and validate exact generated edges before any collector can see them.
+func (b bucketConfig) resolve(ttl bool) ([]float64, string, int, error) {
+	if b.Scale != "" && b.Scale != "linear" && b.Scale != "exponential" {
+		return nil, "", 0, fmt.Errorf("unknown scale %q", b.Scale)
+	}
+	if b.Scale != "" && (!ttl || !b.automatic()) {
+		return nil, "", 0, fmt.Errorf("scale only applies to mode=auto")
+	}
+	if b.automatic() {
+		if !ttl && b.Mode == "auto" {
+			return nil, "", 0, fmt.Errorf("auto requires TTL buckets")
+		}
+		return nil, "", 0, nil
+	}
+	var raw []string
 	switch b.Mode {
 	case "static":
-		return parse(b.Static)
+		raw = b.Static
 	case "linear":
-		sw := parse([]string{b.Start, b.Width})
-		return prometheus.LinearBuckets(sw[0], sw[1], b.Count)
+		raw = []string{b.Start, b.Width}
 	case "exponential":
-		mm := parse([]string{b.Min, b.Max})
-		return prometheus.ExponentialBucketsRange(mm[0], mm[1], b.Count)
+		raw = []string{b.Min, b.Max}
 	default:
-		return nil
+		return nil, "", 0, fmt.Errorf("unknown mode %q", b.Mode)
 	}
+	if len(raw) == 0 || raw[0] == "" {
+		return nil, "", 0, fmt.Errorf("missing bucket boundary")
+	}
+	var suffix, unit string
+	mod := 1
+	if ttl {
+		suffix = raw[0][len(raw[0])-1:]
+		switch suffix {
+		case "s":
+			unit = "seconds"
+		case "h":
+			unit, mod = "hours", secondsPerHour
+		case "d":
+			unit, mod = "days", secondsPerDay
+		default:
+			return nil, "", 0, fmt.Errorf("expected s, h or d suffix")
+		}
+	}
+	vals := make([]float64, len(raw))
+	for i, v := range raw {
+		number, ok := strings.CutSuffix(v, suffix)
+		x, err := strconv.ParseFloat(number, 64)
+		if !ok || err != nil || math.IsNaN(x) || math.IsInf(x, 0) || x < 0 {
+			return nil, "", 0, fmt.Errorf("invalid boundary %q (expected finite nonnegative value with suffix %q)", v, suffix)
+		}
+		vals[i] = x
+	}
+	switch b.Mode {
+	case "linear":
+		if b.Count <= 0 || vals[1] <= 0 {
+			return nil, "", 0, fmt.Errorf("linear requires positive count and width")
+		}
+		vals = prometheus.LinearBuckets(vals[0], vals[1], b.Count)
+	case "exponential":
+		if b.Count < 2 || vals[0] <= 0 || vals[1] <= vals[0] {
+			return nil, "", 0, fmt.Errorf("exponential requires count >= 2 and 0 < min < max")
+		}
+		vals = prometheus.ExponentialBucketsRange(vals[0], vals[1], b.Count)
+	}
+	for i, v := range vals {
+		if math.IsInf(v, 0) || math.IsNaN(v) || (i > 0 && v <= vals[i-1]) {
+			return nil, "", 0, fmt.Errorf("bucket boundaries must be finite and strictly increasing")
+		}
+	}
+	return vals, unit, mod, nil
 }
 
-// ttlBucketsFrom resolves a ttlBuckets config into prometheus bucket boundaries
-// (in the chosen display unit), the unit label, and the seconds-per-unit
-// modifier. static/linear/exponential are computed directly from config (TTL
-// values carry d/h/s suffixes parsed by parseTimeValues); auto and empty mode
-// fall back to fitBuckets, deriving the range from the live ttl histogram.
-func ttlBucketsFrom(b bucketConfig, bucketWidthSec int, histBuckets []int64, defaultTTL, n, paddingPct int, outlierPct float64) (buckets []float64, unit string, modifier int, expirable bool) {
-	if b.Mode == "" || b.Mode == "auto" {
+// Explicit buckets have already passed monconf.validate at startup.
+func ttlBucketsFrom(b bucketConfig, bucketWidthSec int, histBuckets []int64, defaultTTL, n, paddingPct int, outlierPct float64) ([]float64, string, int, bool) {
+	if b.automatic() {
 		return fitBuckets(bucketWidthSec, histBuckets, defaultTTL, n, paddingPct, b.Scale, outlierPct)
 	}
-	parse := func(arr []string) []float64 {
-		vals, u, mod := parseTimeValues(arr)
-		unit, modifier = u, mod
-		return vals
-	}
-	return bucketsFromMode(b, parse), unit, modifier, true
+	vals, unit, mod, _ := b.resolve(true)
+	return vals, unit, mod, true
 }
 
-// sizeBucketsFrom resolves a sizeBuckets config into prometheus bucket
-// boundaries (raw bytes). auto is rejected at config-validation time, so only
-// static/linear/exponential reach here; an unset/invalid mode while the size
-// histogram is enabled is a config error and fatals.
 func sizeBucketsFrom(b bucketConfig) []float64 {
-	out := bucketsFromMode(b, parseFloats)
-	if out == nil {
-		logrus.Fatalf("sizeBuckets: invalid mode %q while size histogram enabled (want static|linear|exponential)", b.Mode)
-	}
-	return out
+	vals, _, _, _ := b.resolve(false)
+	return vals
 }

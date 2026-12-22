@@ -1,363 +1,206 @@
 package main
 
 import (
-	"bytes"
+	"context"
 	"fmt"
-	"log"
 	"net"
-	"os"
 	"strconv"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
 
-	asl "github.com/aerospike/aerospike-client-go/v6/logger"
 	as "github.com/aerospike/aerospike-client-go/v8"
 	"github.com/aerospike/aerospike-client-go/v8/types"
 	logrus "github.com/sirupsen/logrus"
 )
 
-// client is read concurrently by the scan and discovery schedulers and
-// replaced by aeroInit on reconnect; the atomic pointer makes the unlocked
-// reads safe, while aeroMu serializes the (re)connects themselves.
-var client atomic.Pointer[as.Client]
-var scanpol = as.NewScanPolicy()
-var policy = as.NewPolicy()
-var infoPolicy = as.NewInfoPolicy()
-var buf bytes.Buffer
-var backoff = 1.0
-var measureOps []*as.Operation
-var opPolicy *as.WritePolicy
-var aeroMu sync.Mutex // serializes aeroInit so the two schedulers don't race to reconnect
-
-const NON_EXPIRABLE_TTL_VALUE = 4294967295
-
-func findLocalIps() error {
-	// this function is used to find the local node that the code is running on.
-	// by default, this is client.getnodes[0] - but if the node stops/starts, we don't want it
-	// to automatically fail over to a DIFFERENT node. That would be bad.
-	// this should only be called once.
-	// mostly copy pasta from stack overflow
-	logrus.Info("Fetching local interfaces")
-	ifaces, ierr := net.Interfaces()
-	if ierr != nil {
-		logrus.Error("Error while retrieving net.Interfaces:", ierr)
-	}
-	for _, i := range ifaces {
-		logrus.Debug("Fetching addr for iface")
-		addrs, errAd := i.Addrs()
-		if errAd != nil {
-			logrus.Error("Error while retrieving interface addresss:", errAd)
-		}
-		for _, addr := range addrs {
-			var ip net.IP
-			switch v := addr.(type) {
-			case *net.IPNet:
-				ip = v.IP
-			case *net.IPAddr:
-				ip = v.IP
-			}
-			localIps[ip.String()] = true // storing this as a map in case we call twice, don't want dupes
-		}
-	}
-	logrus.Debug("Printing localIp map:", localIps)
-	return nil
+// The SDK maintains its seed connections for the lifetime of the exporter.
+type exporter struct {
+	config   conf
+	client   *as.Client
+	registry *histRegistry
+	localIPs map[string]bool
 }
 
-func aeroInit() error {
-	// Both the scan scheduler and the discovery scheduler can call aeroInit
-	// concurrently; aeroMu serializes the (re)connects while the atomic client
-	// pointer keeps concurrent readers safe. If a peer already (re)connected
-	// while we waited on the lock, reuse that healthy connection rather than
-	// churning it.
-	aeroMu.Lock()
-	defer aeroMu.Unlock()
-	if c := client.Load(); c != nil && c.IsConnected() {
-		return nil
-	}
-
-	logger := log.New(&buf, "AerospikeLogger: ", log.LstdFlags|log.Lshortfile)
-	logger.SetOutput(os.Stdout)
-	asl.Logger.SetLogger(logger)
-
-	if config.Service.Verbose {
-		asl.Logger.SetLevel(asl.DEBUG)
-	} else {
-		asl.Logger.SetLevel(asl.OFF)
-	}
-	clientPolicy, seed, err := config.Service.connectionPolicy()
+func localAddresses() (map[string]bool, error) {
+	addrs, err := net.InterfaceAddrs()
 	if err != nil {
-		logrus.Fatal("Invalid Aerospike connection configuration: ", err)
-		return err
+		return nil, fmt.Errorf("list local addresses: %w", err)
 	}
-	logrus.Info("Connecting to ", seed, "...")
-	c, err := as.NewClientWithPolicyAndHost(clientPolicy, seed)
-
-	if err != nil || !c.IsConnected() {
-		logrus.Fatal("Exception while establishing connection:", err)
-		return err
-	}
-	client.Store(c)
-	logrus.Info("Connected:", c.IsConnected())
-	scanpol.IncludeBinData = false
-	return nil
-}
-
-func getReplicationFactor(n *as.Node, ns string) int64 {
-	cmd := fmt.Sprintf("namespace/%s", ns)
-	repl := getCount(n, "replication-factor", cmd, true)
-	return repl
-}
-
-func countSet(n *as.Node, ns string, set string) int64 {
-	repl := getReplicationFactor(n, ns)
-	logrus.Debug("Found replication factor=", repl, " for ns ", ns)
-	if repl == 0 {
-		logrus.Warn("RF=0? Maybe namespace is typed wrong.")
-		return 0
-	}
-	if set != NullSet {
-		cmd := fmt.Sprintf("sets/%s/%s", ns, set)
-		objCount := getCount(n, "objects", cmd, true)
-		return (objCount / repl)
-	} else {
-		// no set specified — scan covers the entire namespace (all sets + null set),
-		// so use total namespace object count for percentage calculations.
-		cmd := fmt.Sprintf("namespace/%s", ns)
-		totalNsObjects := getCount(n, "objects", cmd, true)
-		logrus.Debug("Found total objects=", totalNsObjects, " for namespace ", ns)
-		return (totalNsObjects / repl)
-	}
-}
-
-func infoSanityCheck(n *as.Node) {
-	info, err := n.RequestInfo(infoPolicy, "status")
-	if backoff < 1 {
-		backoff = 1 // dont let this go to 0
-	}
-	if err != nil || info["status"] != "ok" {
-		logrus.Error("Sanity check failed, calling aeroInit. Status reported as:", info["status"], err)
-		e := aeroInit()
-		if e != nil {
-			logrus.Fatal("AeroInit failed:", e)
+	ips := make(map[string]bool)
+	for _, addr := range addrs {
+		if network, ok := addr.(*net.IPNet); ok {
+			ips[network.IP.String()] = true
 		}
-		n = getLocalNode()
-		backoff = backoff * 1.2
-		backoffTime := time.Duration(backoff) * time.Second
-		logrus.Warn("Retrying sanityCheck with backoff:", backoff)
-		time.Sleep(backoffTime)
-		infoSanityCheck(n) // try again... forever?
-	} else {
-		backoff = backoff * 0.8
 	}
+	return ips, nil
 }
 
-func getCount(n *as.Node, statKey string, cmd string, single bool) int64 {
-	// get count of some asinfo command
-	// use single=true to break on the first match found, or single=false to get sum of all matches
-	// infop := as.NewInfoPolicy()
-	infoSanityCheck(n)
+// Set counters include replicas. Use the current replication factor rather
+// than the configured target when estimating the local primary population.
+func estimateSetCount(ctx context.Context, n infoNode, ns, set string) (int64, error) {
+	if set == "" {
+		// A static monitor with set: null scans the whole namespace.
+		return getCount(n, "master_objects", "namespace/"+ns)
+	}
+	rf, err := getCount(n, "effective_replication_factor", "namespace/"+ns)
+	if err != nil {
+		return 0, err
+	}
+	if rf == 0 {
+		return 0, fmt.Errorf("zero effective replication factor for %s", ns)
+	}
 	var count int64
-	info, err := n.RequestInfo(infoPolicy, cmd)
-	if err != nil {
-		logrus.Error("Info request error for getCount:", err)
-		return -1
-	}
-	vals := strings.Split(info[cmd], ";")
-	for _, v := range vals {
-		innerVals := strings.Split(v, ":")
-		for _, val := range innerVals {
-			if i := strings.Index(val, statKey); i > -1 {
-				if strings.Split(val, "=")[0] == statKey {
-					cnt, err := strconv.Atoi(val[i+len(statKey)+1:])
-					if err != nil {
-						return -1
-					}
-					count += int64(cnt)
-					if single {
-						break // early-exit if we only wanted 1 count from this
-					}
-				}
-			}
+	if set == NullSet {
+		names, err := discoverSets(ctx, n, ns)
+		if err != nil {
+			return 0, err
+		}
+		count, err = setlessCount(ctx, n, ns, names)
+		if err != nil {
+			return 0, err
+		}
+	} else {
+		count, err = getCount(n, "objects", "sets/"+ns+"/"+set)
+		if err != nil {
+			return 0, err
 		}
 	}
-	return count
+	return count / rf, nil
 }
 
-func nodeWarmup(n *as.Node) {
-	logrus.Debug("Warming up node..")
-	warmCount, err := n.WarmUp(5)
+func getCount(n infoNode, statKey, cmd string) (int64, error) {
+	info, err := n.RequestInfo(as.NewInfoPolicy(), cmd)
 	if err != nil {
-		logrus.Fatal("Error during node warmup", err)
+		return 0, fmt.Errorf("request %s: %w", cmd, err)
 	}
-	logrus.Debug("Warmed up connections: ", warmCount)
+	count, parseErr := countField(info[cmd], statKey)
+	if parseErr != nil {
+		return 0, fmt.Errorf("%s: %w", cmd, parseErr)
+	}
+	return count, nil
 }
 
-func getLocalNode() *as.Node {
-	logrus.Debug("Finding local node.")
-	var localNode *as.Node
-	c := client.Load()
-	if c == nil {
+// Missing or malformed counters must not be interpreted as an empty set.
+func countField(raw, key string) (int64, error) {
+	for _, field := range strings.FieldsFunc(raw, func(r rune) bool { return r == ':' || r == ';' }) {
+		if k, v, ok := strings.Cut(field, "="); ok && k == key {
+			if count, err := strconv.ParseInt(v, 10, 64); err == nil && count >= 0 {
+				return count, nil
+			}
+			break
+		}
+	}
+	return 0, fmt.Errorf("invalid or missing counter %s", key)
+}
+
+func (e *exporter) localNode() *as.Node {
+	if !e.client.IsConnected() {
 		return nil
 	}
-	logrus.Debug("Fetching membership list..")
-	nodes := c.GetNodes()
-	logrus.Debug("Looping through active cluster nodes")
-	if config.Service.SkipNodeCheck {
-		localNode = nodes[0]
-	} else {
-		for _, node := range nodes {
-			// convert the node to a string, then split that to find the addr
+	for _, node := range e.client.GetNodes() {
+		if e.config.Service.SkipNodeCheck || e.localIPs[node.GetHost().Name] {
+			return node
+		}
+	}
+	return nil
+}
 
-			nodeStr := fmt.Sprint(node)
-			nodeAddrStrWithPort := strings.Split(nodeStr, " ")
-			if nodeAddrStrWithPort == nil || len(nodeAddrStrWithPort) != 2 {
-				logrus.Error("Did not find expected node format in client.GetNodes")
-				continue
-			}
-			nodeaddrStr := strings.Split(nodeAddrStrWithPort[1], ":")[0]
-			logrus.Debug("Comparing against local ip list..")
-			for localIP := range localIps {
-				if localIP == nodeaddrStr {
-					logrus.Debug("found node with matching localip ", localIP, "==", node)
-					localNode = node
-				}
+func (e *exporter) scan(ctx context.Context) {
+	for _, es := range e.registry.snapshot() {
+		if ctx.Err() != nil {
+			return
+		}
+		if hs, ok := e.registry.get(es.key()); ok {
+			if err := e.scanOne(ctx, es.cfg, hs); err != nil && ctx.Err() == nil {
+				logrus.Errorf("scan failed for %s: %v", es.key(), err)
 			}
 		}
 	}
-	return localNode
 }
 
-func runner() {
-	// Guard the whole scan cycle (not each set): the scheduler can fire again
-	// while a previous runner is mid-loop, and overlapping runs would race on the
-	// shared global scanpol/policy mutated per set in applyScanPolicy.
-	if !running.CompareAndSwap(false, true) {
-		logrus.Warn("Already running. Skipping.")
-		return
-	}
-	defer running.Store(false)
-	if config.Service.AutoDiscover {
-		runnerDiscovery()
-		return
-	}
-	logrus.Debug("Printing namespaces to monitor and their config below.")
-	for _, x := range config.Monitor {
-		logrus.Debugf("%+v", x)
-	}
-	for _, ovr := range config.Monitor {
-		element := ovr.resolve(monconf{})
-		hs, ok := ns_set_to_histSet[nsSetKey(element.Namespace, element.Set)]
-		if !ok {
-			logrus.Warnf("No collectors registered for %s:%s, skipping.", element.Namespace, element.Set)
-			continue
-		}
-		scanOne(element, hs)
-	}
+type scanObservations struct {
+	ttlRange
+	quantileSamples
 }
 
-// runnerDiscovery scans the sets published by the most recent discovery pass,
-// fetching each set's live collectors from the discovery registry.
-func runnerDiscovery() {
-	v := effectiveSets.Load()
-	if v == nil {
-		logrus.Warn("Discovery has not populated any sets yet, skipping scan cycle.")
-		return
+func (e *exporter) scanOne(ctx context.Context, element monconf, hs *histSet) error {
+	start := time.Now()
+	observed := scanObservations{quantileSamples: hs.quantiles.samples()}
+	err := e.updateStats(ctx, element, hs, &observed)
+	var snapshot *quantileSnapshot
+	if err == nil && ctx.Err() == nil && hs.quantiles != nil {
+		snapshot = observed.compute()
 	}
-	sets := v.([]effectiveSet)
-	for _, es := range sets {
-		hs, ok := discoveryRegistry.get(es.key())
-		if !ok {
-			logrus.Warnf("No collectors registered for %s, skipping.", es.key())
-			continue
-		}
-		scanOne(es.cfg, hs)
+	// Scan work must not block discovery. Serialize only the final publication
+	// with pruning, and discard results for a removed or replaced collector.
+	e.registry.mu.RLock()
+	defer e.registry.mu.RUnlock()
+	if e.registry.m[nsSetKey(element.Namespace, element.Set)] != hs {
+		return nil
 	}
-}
-
-// scanOne runs (and times) a single set's scan against the supplied collectors,
-// updating the scan-time and last-updated gauges. Overlap protection lives in
-// the caller: runner() holds the `running` guard for the entire scan cycle.
-func scanOne(element monconf, hs *histSet) {
-	startTime := float64(time.Now().Unix())
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	scanTimes.WithLabelValues(element.Namespace, element.Set).Set(time.Since(start).Seconds())
+	if err != nil {
+		return err
+	}
+	observed.publish(element.Namespace, element.Set)
 	if hs.quantiles != nil {
-		hs.quantiles.reset()
+		hs.quantiles.publish(snapshot)
 	}
-	err := updateStats(element.Namespace, element.Set, element, hs)
-	finishTime := float64(time.Now().Unix())
-	timeToUpdate := float64((finishTime - startTime))
-	timeToUpdateMinutes := float64(timeToUpdate / 60)
-	logrus.Info("Scan for ", element.Namespace, ":", element.Set, " took ", timeToUpdateMinutes, " minutes. Reporting as:", timeToUpdate, " seconds.")
-	scanTimes.WithLabelValues(element.Namespace, element.Set).Set(timeToUpdate)
-
-	if err != "" {
-		logrus.Error("There was a problem updating the stats.", err)
-	} else {
-		if hs.quantiles != nil {
-			hs.quantiles.finalize()
-		}
-		scanLastUpdated.WithLabelValues(element.Namespace, element.Set).Set(finishTime)
-	}
+	scanLastUpdated.WithLabelValues(element.Namespace, element.Set).SetToCurrentTime()
+	return nil
 }
 
-// this stuff is pretty static. wanted it out of the way.
-func initRecSizeVars() ([]*as.Operation, *as.WritePolicy) {
-	writePolicy := as.NewWritePolicy(0, 0)
-	writePolicy.Expiration = as.TTLDontUpdate //dont change the TTL of a record. should result in a no-op.
-	writePolicy.MaxRetries = 10
-	writePolicy.SleepBetweenRetries = 334 //334ms.
-	writePolicy.TotalTimeout = 0          //let socket time it out.
+type metadataClient interface {
+	Operate(*as.WritePolicy, *as.Key, ...*as.Operation) (*as.Record, as.Error)
+}
 
-	// Since the only operations are deemed 'Read Op' this will be a no-op. The writePolicy is demanded by the client driver anyway.
+// A record reader is private to one scan, including its timeout settings.
+type recordReader struct {
+	client     metadataClient
+	operations []*as.Operation
+	policy     *as.WritePolicy
+}
+
+func initRecSizeVars(limits timeouts) ([]*as.Operation, *as.WritePolicy) {
+	writePolicy := as.NewWritePolicy(0, 0)
+	// Read-only Operate sends ReadTouchTTLPercent, not Expiration. Opt out
+	// even when the namespace or set refreshes TTLs by default.
+	writePolicy.ReadTouchTTLPercent = -1
+	writePolicy.Expiration = as.TTLDontUpdate
+	writePolicy.MaxRetries = 10
+	writePolicy.SleepBetweenRetries = 334 * time.Millisecond
+	writePolicy.TotalTimeout = limits.policyTotal
+	writePolicy.SocketTimeout = limits.policySocket
+
 	operations := []*as.Operation{
 		as.ExpReadOp("recordsize", as.ExpRecordSize(), as.ExpReadFlagDefault),
 	}
 	return operations, writePolicy
 }
 
-func measureRecordSize(client *as.Client, key *as.Key, operations []*as.Operation, policy *as.WritePolicy) (int, error) {
+func (r recordReader) measureRecordSize(key *as.Key) (int, error) {
 	// Apply the expression to a record
-	record, err := client.Operate(policy, key, operations...)
+	record, err := r.client.Operate(r.policy, key, r.operations...)
 
 	if err != nil {
 		aerr, ok := err.(*as.AerospikeError)
 		if ok && aerr.ResultCode == types.KEY_NOT_FOUND_ERROR {
 			logrus.Debug("Key not found error. Record was probably deleted or evicted/expired between scan time and metadata read time.")
 			return 0, as.ErrKeyNotFound
-		} else {
-			logrus.Fatal(err)
 		}
+		return 0, err
 	}
 
 	recordsize, rok := record.Bins["recordsize"].(int)
 
 	if !rok {
-		logrus.Error("Could not convert 'recordsize' to int")
+		return 0, fmt.Errorf("invalid recordsize: %T", record.Bins["recordsize"])
 	}
 
-	return recordsize, err
-}
-
-// simple function to take a human duration input like 1m20s and return a time.Duration output
-func parseDur(dur string) time.Duration {
-	parsedDur, err := time.ParseDuration(dur)
-	if err != nil {
-		panic(err)
-	}
-	return parsedDur
-}
-
-// scanErrMsg formats a ScanNode error into the updateStats return string ("" on
-// success). A non-empty result tells scanOne to log the failure and skip the
-// set's last-updated gauge. It is deliberately non-fatal: a single set's scan
-// failure (e.g. a timeout on a large whole-namespace scan) must not take the
-// whole exporter down, which logrus.Fatal would do.
-func scanErrMsg(namespace, set string, err error) string {
-	if err == nil {
-		return ""
-	}
-	return fmt.Sprintf("scan failed for %s:%s: %v", namespace, set, err)
+	return recordsize, nil
 }
 
 // ttlRange tracks the lowest and highest record TTL (raw seconds) seen during a
@@ -379,176 +222,134 @@ func (r *ttlRange) observe(ttlSec uint32) {
 }
 
 // publish writes the observed range to the gauges. When no expirable record was
-// seen it leaves the prior values untouched, avoiding a misleading 0.
+// seen, clear the old range. Only successful scans reach this point.
 func (r *ttlRange) publish(namespace, set string) {
 	if !r.seen {
+		minTTLGauge.DeleteLabelValues(namespace, set)
+		maxTTLGauge.DeleteLabelValues(namespace, set)
 		return
 	}
 	minTTLGauge.WithLabelValues(namespace, set).Set(float64(r.min))
 	maxTTLGauge.WithLabelValues(namespace, set).Set(float64(r.max))
 }
 
-// processRecord folds one successfully-scanned record into the histograms and
-// the ttl range, returning true when the record was expirable (and thus counted
-// toward the exported total). Non-expirable records are skipped.
-func processRecord(rec *as.Result, element monconf, hs *histSet, ttls *ttlRange) bool {
-	needsSize := element.SizeHistogramEnabled || (hs.quantiles != nil && hs.quantiles.needsSize())
-	if rec.Record.Expiration == NON_EXPIRABLE_TTL_VALUE {
-		if needsSize {
-			recordsize, err := measureRecordSize(client.Load(), rec.Record.Key, measureOps, opPolicy)
-			if err != nil && err != as.ErrKeyNotFound {
-				logrus.Errorf("Failure fetching record size. Err: %v", err)
+// processRecord includes permanent records in size metrics only. Return any
+// metadata failure so an incomplete scan cannot replace the last good summaries.
+func (r recordReader) processRecord(rec *as.Result, element monconf, hs *histSet, observed *scanObservations) (bool, error) {
+	expirable := rec.Record.Expiration != as.TTLDontExpire
+	needsSize := element.SizeHistogramEnabled || (expirable && element.TTLBytesHistogramEnabled) || (hs.quantiles != nil && hs.quantiles.needsSize())
+	var size int
+	if needsSize {
+		var err error
+		size, err = r.measureRecordSize(rec.Record.Key)
+		if err != nil && err != as.ErrKeyNotFound {
+			return false, err
+		}
+		if size > 0 {
+			if hs.sizes != nil {
+				hs.sizes.WithLabelValues().Observe(float64(size))
 			}
-			if recordsize != 0 {
-				if element.SizeHistogramEnabled && hs.sizes != nil {
-					hs.sizes.WithLabelValues().Observe(float64(recordsize))
-				}
-				if hs.quantiles != nil {
-					hs.quantiles.observeSize(float64(recordsize))
-				}
+			if hs.quantiles != nil {
+				observed.observeSize(float64(size))
 			}
 		}
-		return false
 	}
-	ttls.observe(rec.Record.Expiration)
-	modifier := hs.modifier
-	if modifier < 1 {
-		modifier = 1
+	if !expirable {
+		return false, nil
 	}
-	expireTime := float64(rec.Record.Expiration) / float64(modifier)
+
+	observed.observe(rec.Record.Expiration)
+	expireTime := float64(rec.Record.Expiration) / float64(max(1, hs.modifier))
 	if hs.counts != nil {
 		hs.counts.WithLabelValues().Observe(expireTime)
 	}
+	if hs.bytes != nil {
+		hs.bytes.addWeight(expireTime, size)
+	}
 	if hs.quantiles != nil {
-		hs.quantiles.observeTTL(expireTime)
-	}
-	observeRecordSize(rec, element, hs, expireTime)
-	return true
-}
-
-// observeRecordSize reads the record's size (a metadata-only, read-only Operate)
-// and feeds the expiry-bytes/size histograms when enabled. The read is skipped entirely
-// when neither histogram is enabled, avoiding a per-record server round-trip.
-func observeRecordSize(rec *as.Result, element monconf, hs *histSet, expireTime float64) {
-	quantilesNeedSize := hs.quantiles != nil && hs.quantiles.needsSize()
-	if !element.TTLBytesHistogramEnabled && !element.SizeHistogramEnabled && !quantilesNeedSize {
-		return
-	}
-	// no-op "Operation"/"Expression" returning metadata only; should not incur IO
-	// expense and does not mutate the record (opPolicy carries TTLDontUpdate).
-	recordsize, err := measureRecordSize(client.Load(), rec.Record.Key, measureOps, opPolicy)
-	if err != nil && err != as.ErrKeyNotFound { // key-not-found is debug-logged earlier and non-fatal.
-		logrus.Errorf("Failure fetching record size. Err: %v", err)
-	}
-	if element.TTLBytesHistogramEnabled && hs.bytes != nil {
-		hs.bytes.addWeight(expireTime, recordsize)
-	}
-	if element.SizeHistogramEnabled && hs.sizes != nil && recordsize != 0 {
-		hs.sizes.WithLabelValues().Observe(float64(recordsize))
-	}
-	if hs.quantiles != nil && recordsize != 0 {
-		hs.quantiles.observeSize(float64(recordsize))
-		hs.quantiles.observeTTLWithSize(expireTime, float64(recordsize))
-	}
-}
-
-// applyScanPolicy configures the shared scan/read policies for one set's scan:
-// timeouts, throttle, and the ScanPercent → MaxRecords sampling. Aerospike
-// dropped native ScanPercent, so we approximate it with a record cap.
-func applyScanPolicy(element monconf, localNode *as.Node, namespace, set string) {
-	scanpol.TotalTimeout = parseDur(element.ScanTotalTimeout)
-	scanpol.SocketTimeout = parseDur(element.ScanSocketTimeout)
-	scanpol.RecordsPerSecond = element.RecordsPerSecond // 0 => no throttle (ahhh!!)
-	switch {
-	case element.ScanPercent > 0 && element.ScanPercent < 100:
-		scanpol.MaxRecords = sampledMaxRecords(element, localNode, namespace, set)
-	case element.ScanPercent >= 100:
-		logrus.Warn("Setting max records to 0 to scan 100% of data, seems kinda silly so warning you..")
-		scanpol.MaxRecords = 0
-	default:
-		scanpol.MaxRecords = int64(element.Recordcount)
-	}
-	policy.TotalTimeout = parseDur(element.PolicyTotalTimeout)
-	policy.SocketTimeout = parseDur(element.PolicySocketTimeout)
-	// The synthetic null set must count ONLY set-less records. A bare set=""
-	// scan is namespace-wide, so filter server-side to records whose set name
-	// is empty. scanpol is a shared global reused across sets, so clear the
-	// filter for named sets or it would leak onto the next scan in the loop.
-	if set == NullSet {
-		scanpol.FilterExpression = as.ExpEq(as.ExpSetName(), as.ExpStringVal(""))
-	} else {
-		scanpol.FilterExpression = nil
-	}
-}
-
-// sampledMaxRecords computes the MaxRecords cap approximating ScanPercent
-// sampling for a set, falling back to 100 when the computed sample is < 1.
-func sampledMaxRecords(element monconf, localNode *as.Node, namespace, set string) int64 {
-	setCount := countSet(localNode, namespace, set)
-	logrus.Debug("Got setCount of:", setCount, " for localNode=", localNode, ", namespace=", namespace, ", set=", set, ".")
-	sampleRecCount := int64(float64(setCount) * element.ScanPercent / 100)
-	if sampleRecCount < 1 {
-		logrus.Warn("Nonsensical record count calculated:", sampleRecCount, ". Defaulting to 100 records.")
-		sampleRecCount = 100
-	}
-	logrus.Debug("Setting max records to ", sampleRecCount, " based off sample percent ", element.ScanPercent)
-	return sampleRecCount
-}
-
-// ensureNode (re)connects the client if needed and returns the local node. The
-// returned string is a non-empty updateStats error message when no usable local
-// node is available; an empty string means localNode is set.
-func ensureNode() (*as.Node, string) {
-	if c := client.Load(); c == nil || !c.IsConnected() {
-		if err := aeroInit(); err != nil {
-			return nil, "Failure during aeroInit()."
+		observed.observeTTL(expireTime)
+		if size > 0 {
+			observed.observeTTLWithSize(expireTime, float64(size))
 		}
 	}
-	localNode := getLocalNode()
-	nodeWarmup(localNode)
-	if localNode == nil {
-		return nil, "Did not find self in node list"
-	}
-	return localNode, ""
+	return true, nil
 }
 
-func updateStats(namespace string, set string, element monconf, hs *histSet) string {
-	logrus.Debug("Running:", running.Load())
-	localNode, msg := ensureNode()
-	if msg != "" {
-		return msg
+// Zero means unlimited to the SDK. A fractional sample must never
+// accidentally expand into an unrestricted scan.
+func recordLimit(m monconf, population int64) int64 {
+	limit := int64(max(0, m.Recordcount))
+	if m.ScanPercent > 0 && m.ScanPercent < 100 {
+		sample := max(int64(1), int64(float64(population)*m.ScanPercent/100))
+		if limit == 0 || sample < limit {
+			return sample
+		}
+	}
+	return limit
+}
+
+func scanPolicy(element monconf, limits timeouts, population int64) *as.ScanPolicy {
+	scanpol := as.NewScanPolicy()
+	scanpol.IncludeBinData = false
+	scanpol.TotalTimeout = limits.scanTotal
+	scanpol.SocketTimeout = limits.scanSocket
+	scanpol.RecordsPerSecond = element.RecordsPerSecond
+	scanpol.MaxRecords = recordLimit(element, population)
+	// The synthetic null set must count ONLY set-less records. A bare set=""
+	// scan is namespace-wide, so filter server-side to records whose set name
+	// is empty.
+	if element.Set == NullSet {
+		scanpol.FilterExpression = as.ExpEq(as.ExpSetName(), as.ExpStringVal(""))
+	}
+	return scanpol
+}
+
+func (e *exporter) updateStats(ctx context.Context, element monconf, hs *histSet, observed *scanObservations) error {
+	namespace, set := element.Namespace, element.Set
+	localNode := e.localNode()
+	if localNode == nil {
+		return fmt.Errorf("no connected local Aerospike node")
+	}
+	if _, err := localNode.WarmUp(5); err != nil {
+		return fmt.Errorf("node warmup: %w", err)
 	}
 
 	logrus.WithFields(logrus.Fields{
 		"namespace": namespace,
 		"set":       set,
 	}).Info("Begin scan/inspection.")
-	applyScanPolicy(element, localNode, namespace, set)
-
-	recs, err := client.Load().ScanNode(scanpol, localNode, namespace, scanSet(set))
-	var ttls ttlRange
-
-	if msg := scanErrMsg(namespace, set, err); msg != "" {
-		logrus.Error(msg)
-		return msg
+	limits, err := element.timeouts()
+	if err != nil {
+		return err
 	}
-
-	// measureRecordSize is needed by both the expiry-bytes and size histograms; initialize
-	// its read-only (TTLDontUpdate) policy once when either is enabled so the
-	// metadata read never falls back to the client's default write policy.
-	quantilesNeedSize := hs.quantiles != nil && hs.quantiles.needsSize()
-	if element.TTLBytesHistogramEnabled || element.SizeHistogramEnabled || quantilesNeedSize {
-		measureOps, opPolicy = initRecSizeVars()
+	var population int64
+	if element.ScanPercent > 0 && element.ScanPercent < 100 {
+		population, err = estimateSetCount(ctx, localNode, namespace, set)
+		if err != nil {
+			return fmt.Errorf("estimate sample size: %w", err)
+		}
 	}
-	counts := drainScan(recs, element, hs, &ttls)
-	ttls.publish(namespace, set)
+	policy := scanPolicy(element, limits, population)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	recs, scanErr := e.client.ScanNode(policy, localNode, namespace, scanSet(set))
+	if scanErr != nil {
+		return fmt.Errorf("start scan: %w", scanErr)
+	}
+	ops, readPolicy := initRecSizeVars(limits)
+	reader := recordReader{client: e.client, operations: ops, policy: readPolicy}
+	counts, err := reader.drainScan(ctx, recs, policy.MaxRecords, element, hs, observed, e.config.Service.Verbose)
+	if err != nil {
+		return fmt.Errorf("read scan: %w", err)
+	}
 	logrus.WithFields(logrus.Fields{
 		"total(records exported)": counts.exported,
 		"totalInspected":          counts.inspected,
 		"namespace":               namespace,
 		"set":                     set,
 	}).Info("Scan complete.")
-	return ""
+	return nil
 }
 
 // scanCounts holds the per-scan tallies returned by drainScan.
@@ -557,35 +358,64 @@ type scanCounts struct {
 	inspected int // records pulled from the scan (incl. non-expirable)
 }
 
-// countRecord folds one successfully-scanned record into the tallies: it always
-// counts toward inspected, and toward exported when the record was expirable.
-func (c *scanCounts) countRecord(rec *as.Result, element monconf, hs *histSet, ttls *ttlRange) {
-	c.inspected++
-	if processRecord(rec, element, hs, ttls) {
-		c.exported++
-	}
+type scanStream interface {
+	Results() <-chan *as.Result
+	Close() as.Error
 }
 
 // drainScan iterates one node's scan result set, feeding each record through
-// processRecord, and stops early once the configured Recordcount cap is hit.
-func drainScan(recs *as.Recordset, element monconf, hs *histSet, ttls *ttlRange) scanCounts {
+// processRecord, and stops early once the effective sample or record limit is hit.
+func (r recordReader) drainScan(ctx context.Context, recs scanStream, limit int64, element monconf, hs *histSet, observed *scanObservations, verbose bool) (scanCounts, error) {
 	var c scanCounts
-	for rec := range recs.Results() {
-		if config.Service.Verbose && element.ReportCount > 0 && c.exported%element.ReportCount == 0 {
-			logrus.Info("Processed ", c.exported, " records...")
+	results := recs.Results()
+	for {
+		var rec *as.Result
+		select {
+		case <-ctx.Done():
+			cancelScan(recs)
+			return c, ctx.Err()
+		case next, ok := <-results:
+			if !ok {
+				return c, ctx.Err()
+			}
+			rec = next
+		}
+		if ctx.Err() != nil {
+			cancelScan(recs)
+			return c, ctx.Err()
 		}
 		if rec.Err != nil {
-			logrus.Error("Error while inspecting scan results: ", rec.Err)
-			logrus.Warn("Sleeping 140s since we hit an error to allow any pending scan to clear out.")
-			time.Sleep(140 * time.Second)
-		} else {
-			c.countRecord(rec, element, hs, ttls)
+			cancelScan(recs)
+			return c, rec.Err
 		}
-		if element.Recordcount != -1 && c.exported >= element.Recordcount {
-			logrus.Debug("Retrieved ", c.exported, " records. Which is >= the limit specified of ", element.Recordcount, ". Will terminate query now.")
-			recs.Close() // close the record set to stop the query
+		c.inspected++
+		expirable, err := r.processRecord(rec, element, hs, observed)
+		if err != nil {
+			cancelScan(recs)
+			return c, err
+		}
+		if expirable {
+			c.exported++
+		}
+		if verbose && element.ReportCount > 0 && c.inspected%element.ReportCount == 0 {
+			logrus.WithContext(ctx).WithFields(logrus.Fields{"namespace": element.Namespace, "set": element.Set, "inspected": c.inspected, "exported": c.exported, "queued": len(results), "capacity": cap(results)}).Info("Scan progress")
+		}
+		if limit > 0 && int64(c.inspected) >= limit {
+			logrus.Debug("Reached inspected record limit: ", limit)
+			cancelScan(recs)
 			break
 		}
 	}
-	return c
+	return c, nil
+}
+
+// Close waits for the SDK's producers. A producer may already be blocked
+// enqueueing an error on the full results channel, so keep draining until
+// the producer closes it, then join the cancellation goroutine.
+func cancelScan(recs scanStream) {
+	done := make(chan struct{})
+	go func() { defer close(done); recs.Close() }()
+	for range recs.Results() {
+	}
+	<-done
 }
