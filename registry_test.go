@@ -375,16 +375,17 @@ func TestQuantileCollectorPerDimensionObserve(t *testing.T) {
 		size: nil, // disabled
 	})
 
+	samples := qc.samples()
 	for i := 1; i <= 10; i++ {
-		qc.observeTTL(float64(i))
-		qc.observeSize(float64(i * 100)) // should be no-op
+		samples.observeTTL(float64(i))
+		samples.observeSize(float64(i * 100)) // should be no-op
 	}
-	qc.finalize()
+	qc.publish(samples.compute())
 
-	if qc.liveTTL == nil {
+	if qc.live.Load().ttl == nil {
 		t.Error("TTL quantile should be computed")
 	}
-	if qc.liveSize != nil {
+	if qc.live.Load().size != nil {
 		t.Error("size quantile should be nil when dimension disabled")
 	}
 }

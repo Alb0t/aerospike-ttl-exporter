@@ -125,7 +125,9 @@ bytes), `size_bytes_*` (record size):
 
 **`expiry_count_*` vs `expiry_bytes_*`:** same TTL distribution, different weighting. `expiry_count_quantiles{quantile="0.5"}` is the TTL below which half the **records** sit; `expiry_bytes_quantiles{quantile="0.5"}` is the TTL below which half the **bytes** sit. They diverge whenever record size correlates with age — e.g. if large records are rewritten (re-TTL'd) more often, the byte-weighted p50 sits higher than the count-weighted p50. Use count for "how many records expire", bytes for capacity questions ("how much space frees up", evict-void-time forecasting).
 
-Quantile summaries are computed from the full scan dataset — not streaming estimates — so they are exact for the sampled records. They are **double-buffered**: partial or failed scans never export; the prior successful run's values persist until the next run completes. By default p20/p50/p90/p99 are emitted for all three dimensions.
+Quantiles are exact for the sampled records. Scrapes continue serving the last successful summaries while the next scan runs and sorts its samples. Failed scans leave those summaries intact. By default the exporter publishes p20/p50/p90/p99 for all three dimensions.
+
+Raw samples belong to a single active scan. When all dimensions are enabled, budget 32 bytes of sample data per expiring record plus slice growth and garbage collection overhead. Completed sets retain only summary results. Use `recordCount` to cap memory on large sets, or disable unused dimensions.
 
 Each dimension can be configured independently via `ttlCountsQuantileTargets`, `sizeQuantileTargets`, and `ttlBytesQuantileTargets`. The blanket `quantileTargets` sets the default for any dimension without its own list. Set a per-dimension list to `[]` to disable that dimension, or `quantileTargets: []` to disable all three at once.
 

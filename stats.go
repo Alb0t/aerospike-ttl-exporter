@@ -118,13 +118,19 @@ func (e *exporter) scan(ctx context.Context) {
 	}
 }
 
+type scanObservations struct {
+	ttlRange
+	quantileSamples
+}
+
 func (e *exporter) scanOne(ctx context.Context, element monconf, hs *histSet) error {
 	start := time.Now()
-	if hs.quantiles != nil {
-		hs.quantiles.reset()
+	observed := scanObservations{quantileSamples: hs.quantiles.samples()}
+	err := e.updateStats(ctx, element, hs, &observed)
+	var snapshot *quantileSnapshot
+	if err == nil && ctx.Err() == nil && hs.quantiles != nil {
+		snapshot = observed.compute()
 	}
-	var ttls ttlRange
-	err := e.updateStats(ctx, element, hs, &ttls)
 	// Scan work must not block discovery. Serialize only the final publication
 	// with pruning, and discard results for a removed or replaced collector.
 	e.registry.mu.RLock()
@@ -139,9 +145,9 @@ func (e *exporter) scanOne(ctx context.Context, element monconf, hs *histSet) er
 	if err != nil {
 		return err
 	}
-	ttls.publish(element.Namespace, element.Set)
+	observed.publish(element.Namespace, element.Set)
 	if hs.quantiles != nil {
-		hs.quantiles.finalize()
+		hs.quantiles.publish(snapshot)
 	}
 	scanLastUpdated.WithLabelValues(element.Namespace, element.Set).SetToCurrentTime()
 	return nil
@@ -223,7 +229,7 @@ func (r *ttlRange) publish(namespace, set string) {
 
 // processRecord includes permanent records in size metrics only. Return any
 // metadata failure so an incomplete scan cannot replace the last good summaries.
-func (r recordReader) processRecord(rec *as.Result, element monconf, hs *histSet, ttls *ttlRange) (bool, error) {
+func (r recordReader) processRecord(rec *as.Result, element monconf, hs *histSet, observed *scanObservations) (bool, error) {
 	expirable := rec.Record.Expiration != as.TTLDontExpire
 	needsSize := element.SizeHistogramEnabled || (expirable && element.TTLBytesHistogramEnabled) || (hs.quantiles != nil && hs.quantiles.needsSize())
 	var size int
@@ -238,7 +244,7 @@ func (r recordReader) processRecord(rec *as.Result, element monconf, hs *histSet
 				hs.sizes.WithLabelValues().Observe(float64(size))
 			}
 			if hs.quantiles != nil {
-				hs.quantiles.observeSize(float64(size))
+				observed.observeSize(float64(size))
 			}
 		}
 	}
@@ -246,7 +252,7 @@ func (r recordReader) processRecord(rec *as.Result, element monconf, hs *histSet
 		return false, nil
 	}
 
-	ttls.observe(rec.Record.Expiration)
+	observed.observe(rec.Record.Expiration)
 	expireTime := float64(rec.Record.Expiration) / float64(max(1, hs.modifier))
 	if hs.counts != nil {
 		hs.counts.WithLabelValues().Observe(expireTime)
@@ -255,9 +261,9 @@ func (r recordReader) processRecord(rec *as.Result, element monconf, hs *histSet
 		hs.bytes.addWeight(expireTime, size)
 	}
 	if hs.quantiles != nil {
-		hs.quantiles.observeTTL(expireTime)
+		observed.observeTTL(expireTime)
 		if size > 0 {
-			hs.quantiles.observeTTLWithSize(expireTime, float64(size))
+			observed.observeTTLWithSize(expireTime, float64(size))
 		}
 	}
 	return true, nil
@@ -292,7 +298,7 @@ func scanPolicy(element monconf, limits timeouts, population int64) *as.ScanPoli
 	return scanpol
 }
 
-func (e *exporter) updateStats(ctx context.Context, element monconf, hs *histSet, ttls *ttlRange) error {
+func (e *exporter) updateStats(ctx context.Context, element monconf, hs *histSet, observed *scanObservations) error {
 	namespace, set := element.Namespace, element.Set
 	localNode := e.localNode()
 	if localNode == nil {
@@ -327,7 +333,7 @@ func (e *exporter) updateStats(ctx context.Context, element monconf, hs *histSet
 	}
 	ops, readPolicy := initRecSizeVars(limits)
 	reader := recordReader{client: e.client, operations: ops, policy: readPolicy}
-	counts, err := reader.drainScan(ctx, recs, policy.MaxRecords, element, hs, ttls, e.config.Service.Verbose)
+	counts, err := reader.drainScan(ctx, recs, policy.MaxRecords, element, hs, observed, e.config.Service.Verbose)
 	if err != nil {
 		return fmt.Errorf("read scan: %w", err)
 	}
@@ -348,7 +354,7 @@ type scanCounts struct {
 
 // drainScan iterates one node's scan result set, feeding each record through
 // processRecord, and stops early once the effective sample or record limit is hit.
-func (r recordReader) drainScan(ctx context.Context, recs *as.Recordset, limit int64, element monconf, hs *histSet, ttls *ttlRange, verbose bool) (scanCounts, error) {
+func (r recordReader) drainScan(ctx context.Context, recs *as.Recordset, limit int64, element monconf, hs *histSet, observed *scanObservations, verbose bool) (scanCounts, error) {
 	var c scanCounts
 	results := recs.Results()
 	for {
@@ -375,7 +381,7 @@ func (r recordReader) drainScan(ctx context.Context, recs *as.Recordset, limit i
 			return c, rec.Err
 		}
 		c.inspected++
-		expirable, err := r.processRecord(rec, element, hs, ttls)
+		expirable, err := r.processRecord(rec, element, hs, observed)
 		if err != nil {
 			cancelScan(recs)
 			return c, err
