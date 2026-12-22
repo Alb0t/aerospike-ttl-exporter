@@ -15,9 +15,9 @@ docker run -d --name "$db" --network "container:$runner" \
   -v "$PWD/scripts/e2e/aerospike.conf:/etc/aerospike/aerospike.template.conf:ro" \
   aerospike/aerospike-server-enterprise:latest >/dev/null
 # Use a release build for process memory measurements.
-docker exec "$runner" go build -o /tmp/exporter .
+docker exec "$runner" bash scripts/e2e/build.sh
 docker exec -e TTL_STRESS=1 "$runner" go test -tags=e2e -run '^TestLoad$' -count=1 -timeout=6m -v ./scripts/e2e
-docker exec "$runner" go build -race -tags=e2e -o /tmp/exporter .
+docker exec "$runner" bash scripts/e2e/build.sh -race -tags=e2e
 # Stall in-flight metadata requests, leaving the exporter and HTTP server live.
 (
   docker exec "$runner" sh -c 'until test -f /tmp/stall; do sleep 0.05; done'

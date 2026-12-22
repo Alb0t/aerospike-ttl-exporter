@@ -419,6 +419,7 @@ just test        # unit tests: bucket resolvers, gauges, discovery, config decod
 just e2e         # metric correctness, discovery, recovery and shutdown
 just stress      # load, scrape latency, active shutdown and metadata timeout
 just gen-check   # e2e read-only proof (requires curl)
+just coverage    # unit and live suites with combined statement coverage
 ```
 
 All recipes run Go in Docker and share module and build caches in Docker volumes.
@@ -445,20 +446,35 @@ seed, 25% sampling, record caps, throttling and scan timeout behavior. Replicati
 factor one makes each node's records distinct. A second namespace uses replication factor two to exercise combined caps, permanent records, tiny samples and setless estimates. The script removes its temporary
 network, certificates and containers on exit.
 
+### Coverage
+
+`just coverage` runs the unit tests and all live suites once, including stress
+and generation checks. It requires Docker and curl. The live tests instrument
+the exporter processes and keep the race detector on for the race-enabled
+scenarios. Go counts each production statement once in the combined result,
+even when multiple suites exercise it. The E2E-only scan barrier is excluded.
+
+Open `coverage/index.html` for a source-level report. The ignored directory
+also contains Go profiles `unit.out`, `live.out` and `combined.out`. CI runs
+the same script, uploads the profiles and HTML as the `exporter-coverage`
+artifact, and requires at least 90% combined statement coverage before release.
+The threshold uses exact counts before rounding.
+
 ### Load and timeout tests
 
 `just stress` runs in disposable Linux containers. It seeds 100,000 expiring
 records with varying sizes and TTLs, then checks three complete scans with all
 histograms and exact p50/p99 summaries enabled. During scanning, the test
-scrapes and decodes `/metrics` every 50 ms after the previous request finishes.
+sends four concurrent requests to `/metrics`, decodes the responses and
+waits 50 ms between batches.
 It requires at least 30 scrapes, p99 at most 500 ms and exporter peak resident
 memory at most 128 MiB (Linux `VmHWM`, excluding the server and test process).
 These are regression limits for this fixture. Larger sets still need explicit
 sampling or record caps to bound exact quantile memory.
 
-The load phase uses an ordinary build. A local Docker run measured 34.4 MiB
-peak RSS and 1.57 ms p99 over 219 requests during three scans. Results depend
-on host load and Docker resources.
+Use `just stress` for load measurements with an ordinary exporter build.
+Coverage instrumentation adds overhead. Results depend on host load and
+Docker resources.
 
 The race-enabled phase verifies SIGTERM with a full result queue. On another
 scan it pauses the database container while the consumer is blocked, then

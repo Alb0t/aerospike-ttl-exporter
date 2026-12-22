@@ -113,7 +113,7 @@ echo "   gens before: $gens_before"
 
 echo "==> starting exporter (log: $LOG)..."
 docker_go --name "$EXPORTER" --network "container:$CONTAINER" -- \
-  go run . -configFile scripts/docker-test.yaml >"$LOG" 2>&1 &
+  bash -c 'bash scripts/e2e/build.sh && exec /tmp/exporter -configFile scripts/docker-test.yaml' >"$LOG" 2>&1 &
 exporter_pid=$!
 for attempt in {1..120}; do
   if curl -sf "http://127.0.0.1:$METRICS_PORT/metrics" >/dev/null; then
@@ -161,8 +161,8 @@ echo "==> sample /metrics lines (illustrative output):"
 echo "${metrics}" | grep -E "^aerospike_ttl_"
 
 # --- Stop exporter, check gens ---
-docker rm -f "$EXPORTER" >/dev/null
-wait "$exporter_pid" || true
+docker stop "$EXPORTER" >/dev/null
+wait "$exporter_pid"
 
 gens_after=$(read_gens "after scan")
 echo "   gens after: $gens_after"

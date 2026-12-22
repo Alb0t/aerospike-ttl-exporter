@@ -75,3 +75,7 @@ e2e:
 # Live load, scrape latency, shutdown under backpressure and metadata timeout
 stress:
     bash scripts/e2e/stress.sh
+
+# Combined statement coverage with the CI floor
+coverage:
+    bash scripts/coverage.sh

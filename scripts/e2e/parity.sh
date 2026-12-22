@@ -19,7 +19,7 @@ trap cleanup EXIT
 docker network create "$runner" >/dev/null
 docker volume create "$runner" >/dev/null
 docker_go -d --network "$runner" --network-alias seed --name "$runner" -v "$runner:/pki" -- sleep infinity >/dev/null
-docker exec "$runner" go build -race -tags=e2e -o /tmp/exporter .
+docker exec "$runner" bash scripts/e2e/build.sh -race -tags=e2e
 docker exec "$runner" bash scripts/e2e/certs.sh
 docker run -d --name "$db" --network "container:$runner" -v "$runner:/pki:ro" \
   -v "$PWD/scripts/e2e/pki.conf:/etc/aerospike/aerospike.template.conf:ro" \

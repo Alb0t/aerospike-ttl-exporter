@@ -74,10 +74,28 @@ func TestLoad(t *testing.T) {
 	var last float64
 	var timings []time.Duration
 	for completed := 0; completed < 3; {
-		begin := time.Now()
-		m, err := scrape()
-		check(t, err)
-		timings = append(timings, time.Since(begin))
+		// Issue four simultaneous HTTP requests. Only compare refresh times
+		// across batches, since concurrent responses can finish out of order.
+		type response struct {
+			m       snapshot
+			err     error
+			elapsed time.Duration
+		}
+		var batch [4]response
+		var wg sync.WaitGroup
+		for i := range batch {
+			wg.Go(func() {
+				begin := time.Now()
+				m, err := scrape()
+				batch[i] = response{m, err, time.Since(begin)}
+			})
+		}
+		wg.Wait()
+		for _, r := range batch {
+			check(t, r.err)
+			timings = append(timings, r.elapsed)
+		}
+		m := batch[0].m
 		if m[updated] > last {
 			last = m[updated]
 			completed++

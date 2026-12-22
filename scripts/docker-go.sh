@@ -6,6 +6,9 @@ docker_go() {
     shift
   done
   shift
+  if [[ -n "${TTL_COVERDIR:-}" ]]; then
+    options+=(-e "GOCOVERDIR=$TTL_COVERDIR")
+  fi
   docker run -v "$PWD:/src" -w /src \
     -v ttl-exporter-mod:/go/pkg/mod -v ttl-exporter-build:/root/.cache/go-build \
     "${options[@]}" golang:1.26 "$@"
