@@ -410,6 +410,21 @@ just run-remote <hostname>    # run locally against a remote Aerospike node
 
 Set `AS_USER`/`AS_PASS` env vars to override Aerospike credentials for `deploy` and `run-remote`.
 
+## Publishing a release
+
+Push a new stable tag (`vMAJOR.MINOR.PATCH`) on the commit you want to release.
+For example, if the next version is `v5.4.1`, run the following commands.
+
+```bash
+git tag v5.4.1
+git push origin v5.4.1
+```
+
+GitHub Actions runs the Go tests, then uses GoReleaser to publish Linux and
+macOS archives for AMD64 and ARM64, Linux DEB and RPM packages, and
+`checksums.txt` to [GitHub Releases](https://github.com/Alb0t/aerospike-ttl-exporter/releases).
+Branch pushes and prerelease tags do not trigger publication.
+
 ## Migration (breaking rename)
 
 One release unified all per-set distribution names into `<dimension>_<kind>`
