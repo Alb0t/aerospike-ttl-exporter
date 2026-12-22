@@ -65,13 +65,21 @@ type histSet struct {
 }
 
 type histRegistry struct {
-	mu  sync.RWMutex
-	reg prometheus.Registerer
-	m   map[string]*histSet
+	sets []effectiveSet
+	mu   sync.RWMutex
+	reg  prometheus.Registerer
+	m    map[string]*histSet
 }
 
 func newHistRegistry(reg prometheus.Registerer) *histRegistry {
 	return &histRegistry{reg: reg, m: make(map[string]*histSet)}
+}
+
+// Each pass replaces the entire immutable list under the same lock as its collectors.
+func (r *histRegistry) snapshot() []effectiveSet {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.sets
 }
 
 // get returns the current collectors for a ns:set key under a read lock.
@@ -105,6 +113,7 @@ func (r *histRegistry) reconcile(sets []effectiveSet) {
 	}
 
 	r.prune(wanted)
+	r.sets = sets
 }
 
 // prune unregisters collectors and deletes the gauge series for sets no longer

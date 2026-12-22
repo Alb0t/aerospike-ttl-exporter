@@ -3,9 +3,7 @@ module github.com/Alb0t/aerospike-ttl-exporter
 go 1.26.12
 
 require (
-	github.com/aerospike/aerospike-client-go/v6 v6.16.4
 	github.com/aerospike/aerospike-client-go/v8 v8.10.0
-	github.com/carlescere/scheduler v0.0.0-20170109141437-ee74d2f83d82
 	github.com/prometheus/client_golang v1.25.0
 	github.com/prometheus/common v0.74.0
 	github.com/sirupsen/logrus v1.10.2

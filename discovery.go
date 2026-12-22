@@ -1,10 +1,10 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	as "github.com/aerospike/aerospike-client-go/v8"
@@ -24,21 +24,6 @@ func scanSet(set string) string {
 	}
 	return set
 }
-
-// discoveryRegistry owns the lifecycle of dynamically-discovered collectors.
-// effectiveSets holds the latest []effectiveSet for the scanner to iterate; it
-// is swapped atomically by runDiscovery and read by the scan runner.
-// INVARIANT: runDiscovery must reconcile discoveryRegistry BEFORE storing into
-// effectiveSets. The runner looks collectors up by the published list, so
-// publishing first would let a scan cycle see a set whose collectors aren't
-// registered yet (it would skip that set for the cycle).
-var discoveryRegistry *histRegistry
-var effectiveSets atomic.Value
-
-// discovery.go implements auto-discovery mode: it asks Aerospike which
-// namespaces and sets exist, reads each set's TTL distribution, and builds
-// histogram bucket configuration automatically (bucket resolution itself
-// lives in buckets.go).
 
 // parseNamespaces parses the semicolon-delimited response of the Aerospike
 // "namespaces" info call into a list of namespace names, dropping empties.
@@ -112,11 +97,14 @@ const discoveryInfoRetryWindow = 30 * time.Second
 
 // reqInfo issues a single asinfo command, retrying with exponential backoff on
 // error until discoveryInfoRetryWindow elapses, then returning the last error.
-func reqInfo(n *as.Node, cmd string) (string, error) {
+func reqInfo(ctx context.Context, n *as.Node, cmd string) (string, error) {
 	deadline := time.Now().Add(discoveryInfoRetryWindow)
 	backoff := 500 * time.Millisecond
 	for {
-		info, err := n.RequestInfo(infoPolicy, cmd)
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		info, err := n.RequestInfo(as.NewInfoPolicy(), cmd)
 		if err == nil {
 			return info[cmd], nil
 		}
@@ -124,7 +112,11 @@ func reqInfo(n *as.Node, cmd string) (string, error) {
 			return "", fmt.Errorf("info command %q failed after %s: %w", cmd, discoveryInfoRetryWindow, err)
 		}
 		logrus.Warnf("Discovery: info command %q failed (%v); retrying in %s", cmd, err, backoff)
-		time.Sleep(backoff)
+		select {
+		case <-time.After(backoff):
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
 		if backoff < 4*time.Second {
 			backoff *= 2
 		}
@@ -132,8 +124,8 @@ func reqInfo(n *as.Node, cmd string) (string, error) {
 }
 
 // discoverNamespaces lists the namespaces present on the node.
-func discoverNamespaces(n *as.Node) ([]string, error) {
-	raw, err := reqInfo(n, "namespaces")
+func discoverNamespaces(ctx context.Context, n *as.Node) ([]string, error) {
+	raw, err := reqInfo(ctx, n, "namespaces")
 	if err != nil {
 		return nil, err
 	}
@@ -145,8 +137,8 @@ func discoverNamespaces(n *as.Node) ([]string, error) {
 }
 
 // discoverSets lists the named sets in a namespace (excludes the null set).
-func discoverSets(n *as.Node, ns string) ([]string, error) {
-	raw, err := reqInfo(n, "sets/"+ns)
+func discoverSets(ctx context.Context, n *as.Node, ns string) ([]string, error) {
+	raw, err := reqInfo(ctx, n, "sets/"+ns)
 	if err != nil {
 		return nil, err
 	}
@@ -163,13 +155,16 @@ func discoverSets(n *as.Node, ns string) ([]string, error) {
 // hasSetlessRecords reports whether the namespace holds records that belong to
 // no set (the null set), computed as namespace total objects minus the sum of
 // per-set objects. Abort discovery on missing counts to preserve the registry.
-func hasSetlessRecords(n *as.Node, ns string, namedSets []string) (bool, error) {
+func hasSetlessRecords(ctx context.Context, n *as.Node, ns string, namedSets []string) (bool, error) {
 	nsObj := getCount(n, "objects", "namespace/"+ns)
 	if nsObj < 0 {
 		return false, fmt.Errorf("missing object count for namespace %s", ns)
 	}
 	var setObj int64
 	for _, s := range namedSets {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
 		c := getCount(n, "objects", "sets/"+ns+"/"+s)
 		if c < 0 {
 			return false, fmt.Errorf("missing object count for %s:%s", ns, s)
@@ -180,8 +175,8 @@ func hasSetlessRecords(n *as.Node, ns string, namedSets []string) (bool, error) 
 }
 
 // discoverDefaultTTL reads the namespace default-ttl in seconds (0 = never).
-func discoverDefaultTTL(n *as.Node, ns string) (int, error) {
-	raw, err := reqInfo(n, "namespace/"+ns)
+func discoverDefaultTTL(ctx context.Context, n *as.Node, ns string) (int, error) {
+	raw, err := reqInfo(ctx, n, "namespace/"+ns)
 	if err != nil {
 		return 0, err
 	}
@@ -194,12 +189,12 @@ func discoverDefaultTTL(n *as.Node, ns string) (int, error) {
 
 // discoverTTLHistogram fetches the ttl-type histogram for a set. An empty set
 // name selects the namespace-level histogram (used for the null set).
-func discoverTTLHistogram(n *as.Node, ns, set string) (bucketWidthSec int, buckets []int64, err error) {
+func discoverTTLHistogram(ctx context.Context, n *as.Node, ns, set string) (bucketWidthSec int, buckets []int64, err error) {
 	cmd := "histogram:namespace=" + ns + ";type=ttl"
 	if set != NullSet {
 		cmd = "histogram:namespace=" + ns + ";set=" + set + ";type=ttl"
 	}
-	raw, err := reqInfo(n, cmd)
+	raw, err := reqInfo(ctx, n, cmd)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -211,14 +206,14 @@ func discoverTTLHistogram(n *as.Node, ns, set string) (bucketWidthSec int, bucke
 // (applying defaults + per-set overrides), reconcile the collector registry,
 // and atomically publish the list for the scan runner. It is the scheduled
 // discovery tick and is also run once synchronously at startup.
-func runDiscovery() {
-	n := getLocalNode()
+func (e *exporter) runDiscovery(ctx context.Context) {
+	n := e.localNode()
 	if n == nil {
 		logrus.Error("Discovery: did not find local node, skipping pass")
 		return
 	}
 
-	namespaces, err := discoverNamespaces(n)
+	namespaces, err := discoverNamespaces(ctx, n)
 	if err != nil {
 		logrus.Error("Discovery: failed to list namespaces:", err)
 		return
@@ -227,13 +222,13 @@ func runDiscovery() {
 	var sets []effectiveSet
 	defaults := make(map[string]int, len(namespaces))
 	for _, ns := range namespaces {
-		ttl, err := discoverDefaultTTL(n, ns)
+		ttl, err := discoverDefaultTTL(ctx, n, ns)
 		if err != nil {
 			logrus.Errorf("Discovery: default-ttl lookup failed for %s: %v", ns, err)
 			return
 		}
 		defaults[ns] = ttl
-		nsSets, err := discoverNamespaceSets(n, ns, ttl)
+		nsSets, err := e.discoverNamespaceSets(ctx, n, ns, ttl)
 		if err != nil {
 			logrus.Errorf("Discovery: pass aborted (keeping previous registry): %v", err)
 			return
@@ -245,8 +240,7 @@ func runDiscovery() {
 	for ns, ttl := range defaults {
 		defaultTTLGauge.WithLabelValues(ns).Set(float64(ttl))
 	}
-	discoveryRegistry.reconcile(sets)
-	effectiveSets.Store(sets)
+	e.registry.reconcile(sets)
 	logrus.Infof("Discovery: reconciled %d set(s) across %d namespace(s)", len(sets), len(namespaces))
 }
 
@@ -255,16 +249,16 @@ func runDiscovery() {
 // Any info failure (reqInfo already retried for the full window) returns an
 // error so the caller skips the whole pass and keeps the previous registry,
 // rather than reconciling against a partial set list and pruning healthy sets.
-func discoverNamespaceSets(n *as.Node, ns string, defaultTTL int) ([]effectiveSet, error) {
-	setNames, err := discoverSets(n, ns)
+func (e *exporter) discoverNamespaceSets(ctx context.Context, n *as.Node, ns string, defaultTTL int) ([]effectiveSet, error) {
+	setNames, err := discoverSets(ctx, n, ns)
 	if err != nil {
 		return nil, fmt.Errorf("set listing failed for %s: %w", ns, err)
 	}
 	// Only add the synthetic null set when the namespace actually has set-less
 	// records; otherwise a set="" scan would just re-cover the named sets (it is
 	// namespace-wide) and double-count. The scan itself is filtered to set-less
-	// records server-side (see applyScanPolicy).
-	setless, err := hasSetlessRecords(n, ns, setNames)
+	// records server-side (see scanPolicy).
+	setless, err := hasSetlessRecords(ctx, n, ns, setNames)
 	if err != nil {
 		return nil, err
 	}
@@ -276,7 +270,7 @@ func discoverNamespaceSets(n *as.Node, ns string, defaultTTL int) ([]effectiveSe
 
 	out := make([]effectiveSet, 0, len(setNames))
 	for _, set := range setNames {
-		es, err := buildSetEntry(n, ns, set, defaultTTL)
+		es, err := e.buildSetEntry(ctx, n, ns, set, defaultTTL)
 		if err != nil {
 			return nil, err
 		}
@@ -288,19 +282,19 @@ func discoverNamespaceSets(n *as.Node, ns string, defaultTTL int) ([]effectiveSe
 // buildSetEntry resolves one discovered ns:set into its effectiveSet: fetch the
 // set's ttl histogram, overlay any monitor override on the discovery defaults,
 // and resolve its buckets.
-func buildSetEntry(n *as.Node, ns, set string, defaultTTL int) (effectiveSet, error) {
-	width, hist, err := discoverTTLHistogram(n, ns, set)
+func (e *exporter) buildSetEntry(ctx context.Context, n *as.Node, ns, set string, defaultTTL int) (effectiveSet, error) {
+	width, hist, err := discoverTTLHistogram(ctx, n, ns, set)
 	if err != nil {
 		return effectiveSet{}, fmt.Errorf("ttl histogram failed for %s:%s: %w", ns, set, err)
 	}
-	ovr := findOverride(config.Monitor, ns, set)
+	ovr := findOverride(e.config.Monitor, ns, set)
 	if ovr != nil {
 		logrus.Debugf("Discovery: %s:%s — found monitor override (ttlBuckets=%+v)", ns, set, ovr.TTLBuckets)
 	}
-	paddingPct := config.Service.DiscoveryRangePaddingPct
-	outlierPct := config.Service.DiscoveryOutlierPct
+	paddingPct := e.config.Service.DiscoveryRangePaddingPct
+	outlierPct := e.config.Service.DiscoveryOutlierPct
 	es := buildEffectiveSet(ns, set, width, hist, defaultTTL,
-		config.Service.DiscoveryDefaults, ovr, config.Service.DiscoveryBucketCount,
+		e.config.Service.DiscoveryDefaults, ovr, e.config.Service.DiscoveryBucketCount,
 		paddingPct, outlierPct)
 	logDiscoveredSet(ns, set, defaultTTL, width, hist, paddingPct, outlierPct, es)
 	return es, nil

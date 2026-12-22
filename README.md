@@ -472,4 +472,4 @@ error rather than silently doing nothing.
 
 ## Graceful shutdown
 
-The exporter handles `SIGINT`/`SIGTERM`: stops scheduler jobs, drains the HTTP server (5s timeout), and exits cleanly.
+On `SIGINT` or `SIGTERM`, the exporter cancels scan and discovery work, drains HTTP requests and closes the Aerospike client. Shutdown has a five-second grace period. If a blocking SDK call outlasts that period, the process exits with an error.

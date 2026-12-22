@@ -6,10 +6,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
-	"github.com/carlescere/scheduler"
 	"github.com/prometheus/client_golang/prometheus"
 	log "github.com/sirupsen/logrus"
 	"gopkg.in/yaml.v3"
@@ -22,10 +20,6 @@ import (
 var buildVersion = "dev"
 var buildCommit = "unknown"
 var configFile = flag.String("configFile", "/etc/ttl-aerospike-exporter.yaml", "The yaml config file for the exporter")
-
-// ns_set_to_histSet maps "ns:set" to the collectors built at startup for the
-// legacy (non-discovery) path. Written once during setup, read-only afterwards.
-var ns_set_to_histSet = make(map[string]*histSet)
 
 var buildInfo = prometheus.NewGaugeVec(
 	prometheus.GaugeOpts{
@@ -84,11 +78,6 @@ var maxTTLGauge = prometheus.NewGaugeVec(
 	},
 	[]string{"namespace", "set"},
 )
-
-// these are global because im lazy
-var running atomic.Bool              // guards against overlapping scans (scheduler may fire while a scan is still running).
-var localIps = make(map[string]bool) // map to prevent duplicates, and a list of what our local ips are
-var config conf
 
 type conf struct {
 	Service serviceConf
@@ -535,46 +524,6 @@ func parseTimeValues(arr []string) ([]float64, string, int) {
 	return values, unitDesc, secondsPerUnit
 }
 
-// setup performs all runtime initialization: load config, register metrics,
-// connect to Aerospike, and start the scan scheduler. It is called from main()
-// rather than init() so the package can be imported by tests without parsing
-// flags, reading a config file, or opening network connections.
-// It returns the scheduler jobs it started so main() can stop them on shutdown.
-func setup() []*scheduler.Job {
-	config.setConf()
-	log.SetFormatter(&log.TextFormatter{
-		FullTimestamp: true,
-	})
-	log.SetOutput(os.Stdout)
-
-	if config.Service.Verbose {
-		log.SetLevel(log.DebugLevel)
-	} else {
-		log.SetLevel(log.InfoLevel)
-	}
-
-	// In auto-discovery mode the per-set histograms are built dynamically by the
-	// discovery tick (see setupDiscovery below), so skip the static loop.
-	if !config.Service.AutoDiscover {
-		for i := range config.Monitor {
-			buildLegacyHistograms(config.Monitor[i])
-		}
-	}
-	registerCoreMetrics()
-
-	// create a list of local ips to compare against and ensure we are checking the local node only
-	// this should only need to happen once
-	err := findLocalIps()
-	if err != nil {
-		log.Error("Exception in findLocalIps:", err)
-	}
-
-	// create client connection and setup policy
-	aeroInit()
-
-	return startSchedulers()
-}
-
 // registerCoreMetrics registers the process-wide collectors present in both
 // discovery and legacy modes; per-set histograms are registered separately.
 func registerCoreMetrics() {
@@ -588,39 +537,7 @@ func registerCoreMetrics() {
 	buildInfo.WithLabelValues(buildVersion, buildCommit).Set(1)
 }
 
-// startSchedulers starts the discovery (if enabled) and scan scheduler jobs and
-// returns them so main() can stop them on shutdown. Discovery is started first
-// so its initial synchronous pass populates metrics before the first scan.
-func startSchedulers() []*scheduler.Job {
-	var jobs []*scheduler.Job
-
-	// In discovery mode, build the initial set list synchronously so metrics
-	// exist before the first scan, then re-discover on its own cadence.
-	if config.Service.AutoDiscover {
-		if job := setupDiscovery(); job != nil {
-			jobs = append(jobs, job)
-		}
-	}
-
-	if config.Service.Verbose {
-		log.Info("Starting scheduler..")
-	}
-	// start process to start polling for stats
-	scanJob, err := scheduler.Every(config.Service.FrequencySecs).Seconds().Run(runner)
-	if err != nil {
-		log.Error("Failed to schedule scan job:", err)
-	} else {
-		jobs = append(jobs, scanJob)
-	}
-	return jobs
-}
-
-// buildLegacyHistograms registers the per-set collectors for one explicit
-// monitor entry (non-discovery mode) and records them in the lookup map the
-// legacy scan path reads. Buckets come from the entry's explicit config;
-// auto/empty TTL modes are rejected at config-validation time
-// (validateLegacyTTLModes) since this path has no live histogram to fit.
-func buildLegacyHistograms(override monconfOverride) {
+func staticSet(override monconfOverride) effectiveSet {
 	cfg := override.resolve(staticDefaults())
 	buckets, ttlUnit, modifier, expirable := ttlBucketsFrom(cfg.TTLBuckets, 0, nil, 0, 0, 0, 0)
 	es := effectiveSet{
@@ -632,25 +549,5 @@ func buildLegacyHistograms(override monconfOverride) {
 		expirable: expirable,
 		cfg:       cfg,
 	}
-	ns_set_to_histSet[es.key()] = buildHistSet(prometheus.DefaultRegisterer, es, "")
-}
-
-// setupDiscovery initializes the discovery registry, runs one synchronous
-// discovery pass (so metrics are populated promptly), and schedules periodic
-// re-discovery on its own interval independent of the scan cadence. It returns
-// the scheduled job so main() can stop it on shutdown (nil if scheduling fails).
-func setupDiscovery() *scheduler.Job {
-	discoveryRegistry = newHistRegistry(prometheus.DefaultRegisterer)
-	interval := config.Service.DiscoveryIntervalSecs
-	if interval <= 0 {
-		interval = config.Service.FrequencySecs
-	}
-	log.Info("Auto-discovery enabled. Running initial discovery pass..")
-	runDiscovery()
-	job, err := scheduler.Every(interval).Seconds().Run(runDiscovery)
-	if err != nil {
-		log.Error("Failed to schedule discovery job:", err)
-		return nil
-	}
-	return job
+	return es
 }
