@@ -16,23 +16,11 @@ import (
 // indistinguishable from an absent label, so we use an explicit sentinel.
 const NullSet = "NULLSET"
 
-// Named sets matching the reserved label gain one leading tilde. Escaping
-// the entire family (~NULLSET, ~~NULLSET, ...) keeps this mapping reversible.
-func namedSetLabel(raw string) string {
-	if strings.TrimLeft(raw, "~") == NullSet {
-		return "~" + raw
-	}
-	return raw
-}
-
 // scanSet returns the Aerospike set name to pass to the client.  NullSet is
 // mapped back to "" because the Aerospike client treats "" as "no set filter".
 func scanSet(set string) string {
 	if set == NullSet {
 		return ""
-	}
-	if strings.TrimLeft(set, "~") == NullSet {
-		return set[1:]
 	}
 	return set
 }
@@ -252,7 +240,7 @@ func discoverDefaultTTL(ctx context.Context, n infoNode, ns string) (int, error)
 func discoverTTLHistogram(ctx context.Context, n infoNode, ns, set string) (bucketWidthSec int, buckets []int64, err error) {
 	cmd := "histogram:namespace=" + ns + ";type=ttl"
 	if set != NullSet {
-		cmd = "histogram:namespace=" + ns + ";set=" + scanSet(set) + ";type=ttl"
+		cmd = "histogram:namespace=" + ns + ";set=" + set + ";type=ttl"
 	}
 	raw, err := reqInfo(ctx, n, cmd)
 	if err != nil {
@@ -344,9 +332,6 @@ func (e *exporter) discoverNamespaceSets(ctx context.Context, n *as.Node, ns str
 	}
 	if err != nil {
 		logrus.Warnf("Discovery: setless check for %s failed, retaining prior membership: %v", ns, err)
-	}
-	for i, name := range setNames {
-		setNames[i] = namedSetLabel(name)
 	}
 	if setless {
 		setNames = append(setNames, NullSet)

@@ -277,14 +277,14 @@ func TestExporter(t *testing.T) {
 	}
 	// Start immediately after creating a new set, before assuming that nsup
 	// has published its TTL histogram. Leave the default 3h discovery interval.
-	named := series{"test", "~NULLSET"}
-	put(t, c, "test", "NULLSET", "one", 900, 32)
-	put(t, c, "test", "NULLSET", "two", 900, 32)
+	freshSet := series{"test", "fresh"}
+	put(t, c, "test", freshSet.set, "one", 900, 32)
+	put(t, c, "test", freshSet.set, "two", 900, 32)
 	cold := t.TempDir() + "/cold.yaml"
 	check(t, os.WriteFile(cold, []byte("service: {autoDiscover: true}\n"), 0600))
 	stopCold := start(t, cold)
-	initial := await(t, "first auto-fit scan", func(m snapshot) bool { return m[named.key("scan_last_updated")] > 0 })
-	initial.expect(t, named.key("size_bytes_quantiles_count"), 2)
+	initial := await(t, "first auto-fit scan", func(m snapshot) bool { return m[freshSet.key("scan_last_updated")] > 0 })
+	initial.expect(t, freshSet.key("size_bytes_quantiles_count"), 2)
 	// Every fitted bound must carry seconds and agree with the actual
 	// scanned TTLs, independently of the server's histogram resolution.
 	lo, hi := initial[mixed.key("min_ttl_seconds")], initial[mixed.key("max_ttl_seconds")]
@@ -358,7 +358,6 @@ func TestExporter(t *testing.T) {
 	m.expect(t, late.key("size_bytes_quantiles_count"), 1)
 	m.absent(t, late, "expiry_count_hist")
 	m.expect(t, null.key("size_bytes_quantiles_count"), 1)
-	m.expect(t, named.key("size_bytes_quantiles_count"), 2)
 	m.expect(t, mixed.key("size_bytes_quantiles_count"), 3)
 	keys, partial, resume := pauseScan(t, c, null)
 	for _, k := range keys {
@@ -374,7 +373,6 @@ func TestExporter(t *testing.T) {
 	}
 	m = await(t, "live NULLSET removal", func(m snapshot) bool { _, exists := m[null.key("scan_last_updated")]; return !exists })
 	m.absent(t, null, "")
-	m.expect(t, named.key("size_bytes_quantiles_count"), 2)
 	m.expect(t, late.key("size_bytes_quantiles_count"), 1)
 
 	resume()
@@ -382,7 +380,6 @@ func TestExporter(t *testing.T) {
 		return m[mixed.key("scan_last_updated")] > partial[mixed.key("scan_last_updated")]
 	})
 	m.absent(t, null, "")
-	m.expect(t, named.key("size_bytes_quantiles_count"), 2)
 
 	_, partial, resume = pauseScan(t, c, late)
 	check(t, os.WriteFile("/tmp/restart", nil, 0600))

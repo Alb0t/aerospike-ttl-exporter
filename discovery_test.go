@@ -461,15 +461,6 @@ func TestDiscoveryRetry(t *testing.T) {
 	retryDiscovery(ctx, time.Second, time.Second, func(context.Context) bool { t.Fatal("retried after cancellation"); return false })
 }
 
-func TestSetLabelRoundTrip(t *testing.T) {
-	for _, s := range []string{"regular", "NULLSET", "~NULLSET", "~~NULLSET", "~abc"} {
-		label := namedSetLabel(s)
-		if label == NullSet || scanSet(label) != s {
-			t.Errorf("%q mapped to %q", s, label)
-		}
-	}
-}
-
 func TestInvalidLiveHistogram(t *testing.T) {
 	for _, raw := range []string{"bucket-width=0:buckets=0,1", "bucket-width=1:buckets=-1"} {
 		if _, _, err := parseTTLHistogram(raw); err == nil {

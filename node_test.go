@@ -24,12 +24,12 @@ func (n infoStub) RequestInfo(_ *as.InfoPolicy, names ...string) (map[string]str
 func TestPopulationEstimates(t *testing.T) {
 	ctx := t.Context()
 	n := infoStub{
-		"namespace/ns":    "master_objects=50;objects=100;effective_replication_factor=2",
-		"sets/ns":         "set=a:objects=40;set=NULLSET:objects=30;",
-		"sets/ns/a":       "objects=40",
-		"sets/ns/NULLSET": "objects=30",
+		"namespace/ns": "master_objects=50;objects=100;effective_replication_factor=2",
+		"sets/ns":      "set=a:objects=40;set=b:objects=30;",
+		"sets/ns/a":    "objects=40",
+		"sets/ns/b":    "objects=30",
 	}
-	for set, want := range map[string]int64{"": 50, "a": 20, "~NULLSET": 15, NullSet: 15} {
+	for set, want := range map[string]int64{"": 50, "a": 20, "b": 15, NullSet: 15} {
 		got, err := estimateSetCount(ctx, n, "ns", set)
 		if err != nil || got != want {
 			t.Errorf("set %q: %d, %v; want %d", set, got, err, want)
@@ -72,7 +72,7 @@ func TestInfoBackoff(t *testing.T) {
 
 func TestDiscoveryInfoResponses(t *testing.T) {
 	ctx := t.Context()
-	const histogram = "histogram:namespace=ns;set=NULLSET;type=ttl"
+	const histogram = "histogram:namespace=ns;set=b;type=ttl"
 	n := infoStub{"namespaces": "ns;", "namespace/ns": "default-ttl=120", histogram: "hist-unavailable"}
 	names, err := discoverNamespaces(ctx, n)
 	if err != nil || len(names) != 1 || names[0] != "ns" {
@@ -84,7 +84,7 @@ func TestDiscoveryInfoResponses(t *testing.T) {
 	}
 	e := exporter{}
 	e.config.setDefaults()
-	build := func() (effectiveSet, error) { return e.buildSetEntry(ctx, n, "ns", "~NULLSET", ttl) }
+	build := func() (effectiveSet, error) { return e.buildSetEntry(ctx, n, "ns", "b", ttl) }
 	if _, err := build(); err == nil {
 		t.Fatal("accepted unavailable auto-fit histogram")
 	}
@@ -94,7 +94,7 @@ func TestDiscoveryInfoResponses(t *testing.T) {
 		t.Fatal(set, err)
 	}
 	n[histogram] = "hist-unavailable"
-	e.config.Monitor = []monconfOverride{{Namespace: "ns", Set: "~NULLSET", TTLBuckets: &bucketConfig{Mode: "static", Static: []string{"1h", "2h"}}}}
+	e.config.Monitor = []monconfOverride{{Namespace: "ns", Set: "b", TTLBuckets: &bucketConfig{Mode: "static", Static: []string{"1h", "2h"}}}}
 	set, err = build()
 	if err != nil || set.modifier != 3600 {
 		t.Fatal("explicit override required live histogram", set, err)

@@ -259,7 +259,7 @@ The exporter asks Aerospike which namespaces and sets exist, reads each set's TT
 
 **Resilience:** Each info command retries with exponential backoff (500ms → 4s) for up to 30 seconds. If any call fails after the retry window, the entire discovery pass is skipped and the previous registry is kept — a transient blip won't prune healthy sets. Namespace and set counts can disagree during concurrent writes. Before adding or removing a setless series, discovery confirms local membership with a filtered metadata scan limited to one match and a one-second timeout. It also probes on count errors. A failed probe preserves previous membership and allows named sets to proceed. Incomplete passes retry after one second with exponential backoff capped at the smaller of 30 seconds and the discovery interval. The initial scan starts after the first successful pass.
 
-**Set names** use the same representation in monitor entries and Prometheus labels. `NULLSET` selects setless records. To reference a real set named `NULLSET`, use `~NULLSET`. For names consisting of leading tildes followed by `NULLSET`, add one more tilde. Other names are unchanged. A static monitor with YAML `set: null` scans the whole namespace.
+Use `NULLSET` to select setless records. A static monitor with YAML `set: null` scans the whole namespace.
 
 **Pruning:** Sets that no longer exist on the Aerospike node are dropped from the registry, and their gauge series (`min_ttl_seconds`, `max_ttl_seconds`, `scan_time_seconds`, `scan_last_updated`) are deleted. The per-namespace `default_ttl_seconds` gauge is deleted once no sets survive in that namespace.
 
