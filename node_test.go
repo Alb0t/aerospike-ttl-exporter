@@ -70,6 +70,25 @@ func TestInfoBackoff(t *testing.T) {
 	})
 }
 
+// Simulate a successful transport response that omitted the requested key.
+type incompleteInfo struct{}
+
+func (incompleteInfo) RequestInfo(*as.InfoPolicy, ...string) (map[string]string, as.Error) {
+	return map[string]string{"sets/other": ""}, nil
+}
+
+func TestMissingSetListingIsNotEmpty(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		if _, err := discoverSets(t.Context(), incompleteInfo{}, "ns"); err == nil || !strings.Contains(err.Error(), "missing response key") {
+			t.Fatalf("missing listing must abort discovery, got %v", err)
+		}
+		sets, err := discoverSets(t.Context(), infoStub{"sets/ns": ""}, "ns")
+		if err != nil || len(sets) != 0 {
+			t.Fatalf("explicitly empty listing: %v, %v", sets, err)
+		}
+	})
+}
+
 func TestDiscoveryInfoResponses(t *testing.T) {
 	ctx := t.Context()
 	const histogram = "histogram:namespace=ns;set=b;type=ttl"

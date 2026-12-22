@@ -469,31 +469,43 @@ func TestInvalidLiveHistogram(t *testing.T) {
 	}
 }
 
-func TestIncludeSetless(t *testing.T) {
-	failed := context.DeadlineExceeded
+func TestSetlessDiscovery(t *testing.T) {
+	// These independently read counters imply zero setless records, even
+	// though a concurrent insert may have made the estimate obsolete.
+	n := infoStub{"namespace/ns": "objects=10", "sets/ns": "set=a:objects=10;", "sets/ns/a": "objects=10"}
 	for _, tc := range []struct {
-		name        string
-		previous    bool
-		count       int64
-		countErr    error
-		found       bool
-		probeErr    error
-		want, probe bool
+		name            string
+		previous, found bool
+		err             error
+		want            bool
 	}{
-		{"empty fast path", false, 0, nil, false, nil, false, false},
-		{"concurrent inserts", false, 0, failed, true, nil, true, true},
-		{"concurrent deletes", false, 1, nil, false, nil, false, true},
-		{"positive confirmed", false, 1, nil, true, nil, true, true},
-		{"timeout preserves existing", true, 0, nil, false, failed, true, true},
-		{"timeout creates nothing", false, 2, nil, false, failed, false, true},
-		{"zero during writes", true, 0, nil, true, nil, true, true},
-		{"last record gone", true, 0, nil, false, nil, false, true},
+		{"false zero on first pass", false, true, nil, true},
+		{"named records only", false, false, nil, false},
+		{"timeout preserves existing", true, false, context.DeadlineExceeded, true},
+		{"timeout creates nothing", false, false, context.DeadlineExceeded, false},
+		{"last record gone", true, false, nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			called := false
-			got, err := includeSetless(tc.previous, tc.count, tc.countErr, func() (bool, error) { called = true; return tc.found, tc.probeErr })
-			if called != tc.probe || got != tc.want || err != tc.probeErr {
-				t.Fatalf("membership=%v probe=%v err=%v", got, called, err)
+			e := exporter{registry: newHistRegistry(prometheus.NewRegistry())}
+			e.config.Service.DiscoveryDefaults.TTLBuckets = bucketConfig{Mode: "static", Static: []string{"60s"}}
+			if tc.previous {
+				e.registry.reconcile([]effectiveSet{{namespace: "ns", set: NullSet}})
+			}
+			calls := 0
+			sets, err := e.discoverNamespaceSets(t.Context(), n, "ns", 0, func() (bool, error) {
+				calls++
+				return tc.found, tc.err
+			})
+			want := []string{"a"}
+			if tc.want {
+				want = append(want, NullSet)
+			}
+			var got []string
+			for _, set := range sets {
+				got = append(got, set.set)
+			}
+			if err != nil || calls != 1 || !reflect.DeepEqual(got, want) {
+				t.Fatalf("sets=%v want=%v probes=%d err=%v", got, want, calls, err)
 			}
 		})
 	}

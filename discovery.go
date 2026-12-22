@@ -108,9 +108,15 @@ func reqInfo(ctx context.Context, n infoNode, cmd string) (string, error) {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
-		info, err := n.RequestInfo(as.NewInfoPolicy(), cmd)
+		info, requestErr := n.RequestInfo(as.NewInfoPolicy(), cmd)
+		var err error = requestErr
 		if err == nil {
-			return info[cmd], nil
+			// An explicitly empty set listing is valid. A missing key is
+			// incomplete and must never authorize pruning existing sets.
+			if value, ok := info[cmd]; ok {
+				return value, nil
+			}
+			err = fmt.Errorf("missing response key %q", cmd)
 		}
 		if !time.Now().Before(deadline) {
 			return "", fmt.Errorf("info command %q failed after %s: %w", cmd, discoveryInfoRetryWindow, err)
@@ -177,21 +183,6 @@ func setlessCount(ctx context.Context, n infoNode, ns string, namedSets []string
 		}
 	}
 	return remaining, nil
-}
-
-// A positive difference can be caused by concurrent deletes, and a negative
-// one by inserts. Confirm membership on this node before adding a synthetic
-// series. Even an exact zero needs confirmation before pruning a live series.
-// An inconclusive probe must not block named sets or change prior membership.
-func includeSetless(previous bool, count int64, countErr error, probe func() (bool, error)) (bool, error) {
-	if !previous && countErr == nil && count == 0 {
-		return false, nil
-	}
-	found, err := probe()
-	if err != nil {
-		return previous, err
-	}
-	return found, nil
 }
 
 // MaxRecords bounds returned matches, not records visited by the server.
@@ -293,7 +284,7 @@ func (e *exporter) discover(ctx context.Context) bool {
 			return false
 		}
 		defaults[ns] = ttl
-		nsSets, err := e.discoverNamespaceSets(ctx, n, ns, ttl)
+		nsSets, err := e.discoverNamespaceSets(ctx, n, ns, ttl, func() (bool, error) { return e.probeSetless(ctx, n, ns) })
 		if err != nil {
 			logrus.Errorf("Discovery: pass aborted (keeping previous registry): %v", err)
 			return false
@@ -315,28 +306,23 @@ func (e *exporter) discover(ctx context.Context) bool {
 // Any info failure (reqInfo already retried for the full window) returns an
 // error so the caller skips the whole pass and keeps the previous registry,
 // rather than reconciling against a partial set list and pruning healthy sets.
-func (e *exporter) discoverNamespaceSets(ctx context.Context, n *as.Node, ns string, defaultTTL int) ([]effectiveSet, error) {
+func (e *exporter) discoverNamespaceSets(ctx context.Context, n infoNode, ns string, defaultTTL int, probe func() (bool, error)) ([]effectiveSet, error) {
 	setNames, err := discoverSets(ctx, n, ns)
 	if err != nil {
 		return nil, fmt.Errorf("set listing failed for %s: %w", ns, err)
 	}
-	// Only add the synthetic null set when the namespace actually has set-less
-	// records; otherwise a set="" scan would just re-cover the named sets (it is
-	// namespace-wide) and double-count. The scan itself is filtered to set-less
-	// records server-side (see scanPolicy).
-	count, countErr := setlessCount(ctx, n, ns, setNames)
-	_, previous := e.registry.get(nsSetKey(ns, NullSet))
-	setless, err := includeSetless(previous, count, countErr, func() (bool, error) { return e.probeSetless(ctx, n, ns) })
+	// Namespace and set counts are read at different instants. Even a zero
+	// difference can hide setless records during concurrent writes.
+	setless, err := probe()
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
 	if err != nil {
+		_, setless = e.registry.get(nsSetKey(ns, NullSet))
 		logrus.Warnf("Discovery: setless check for %s failed, retaining prior membership: %v", ns, err)
 	}
 	if setless {
 		setNames = append(setNames, NullSet)
-	} else {
-		logrus.Debugf("Discovery: %s — no set-less records, skipping null set", ns)
 	}
 
 	out := make([]effectiveSet, 0, len(setNames))
