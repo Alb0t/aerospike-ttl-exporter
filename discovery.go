@@ -107,9 +107,13 @@ func infoKV(raw, sep string) map[string]string {
 // and the previous registry kept — a blip must not kill a healthy exporter.
 const discoveryInfoRetryWindow = 30 * time.Second
 
+type infoNode interface {
+	RequestInfo(*as.InfoPolicy, ...string) (map[string]string, as.Error)
+}
+
 // reqInfo issues a single asinfo command, retrying with exponential backoff on
 // error until discoveryInfoRetryWindow elapses, then returning the last error.
-func reqInfo(ctx context.Context, n *as.Node, cmd string) (string, error) {
+func reqInfo(ctx context.Context, n infoNode, cmd string) (string, error) {
 	deadline := time.Now().Add(discoveryInfoRetryWindow)
 	backoff := 500 * time.Millisecond
 	for {
@@ -136,7 +140,7 @@ func reqInfo(ctx context.Context, n *as.Node, cmd string) (string, error) {
 }
 
 // discoverNamespaces lists the namespaces present on the node.
-func discoverNamespaces(ctx context.Context, n *as.Node) ([]string, error) {
+func discoverNamespaces(ctx context.Context, n infoNode) ([]string, error) {
 	raw, err := reqInfo(ctx, n, "namespaces")
 	if err != nil {
 		return nil, err
@@ -149,7 +153,7 @@ func discoverNamespaces(ctx context.Context, n *as.Node) ([]string, error) {
 }
 
 // discoverSets lists the named sets in a namespace (excludes the null set).
-func discoverSets(ctx context.Context, n *as.Node, ns string) ([]string, error) {
+func discoverSets(ctx context.Context, n infoNode, ns string) ([]string, error) {
 	raw, err := reqInfo(ctx, n, "sets/"+ns)
 	if err != nil {
 		return nil, err
@@ -166,7 +170,7 @@ func discoverSets(ctx context.Context, n *as.Node, ns string) ([]string, error) 
 
 // setlessCount subtracts named sets from the namespace inventory. The
 // observations are not atomic, so discard inconsistent or incomplete passes.
-func setlessCount(ctx context.Context, n *as.Node, ns string, namedSets []string) (int64, error) {
+func setlessCount(ctx context.Context, n infoNode, ns string, namedSets []string) (int64, error) {
 	remaining, err := getCount(n, "objects", "namespace/"+ns)
 	if err != nil {
 		return 0, err
@@ -231,7 +235,7 @@ func (e *exporter) probeSetless(ctx context.Context, n *as.Node, ns string) (boo
 }
 
 // discoverDefaultTTL reads the namespace default-ttl in seconds (0 = never).
-func discoverDefaultTTL(ctx context.Context, n *as.Node, ns string) (int, error) {
+func discoverDefaultTTL(ctx context.Context, n infoNode, ns string) (int, error) {
 	raw, err := reqInfo(ctx, n, "namespace/"+ns)
 	if err != nil {
 		return 0, err
@@ -245,7 +249,7 @@ func discoverDefaultTTL(ctx context.Context, n *as.Node, ns string) (int, error)
 
 // discoverTTLHistogram fetches the ttl-type histogram for a set. The NULLSET
 // label selects the namespace-level histogram (used for the null set).
-func discoverTTLHistogram(ctx context.Context, n *as.Node, ns, set string) (bucketWidthSec int, buckets []int64, err error) {
+func discoverTTLHistogram(ctx context.Context, n infoNode, ns, set string) (bucketWidthSec int, buckets []int64, err error) {
 	cmd := "histogram:namespace=" + ns + ";type=ttl"
 	if set != NullSet {
 		cmd = "histogram:namespace=" + ns + ";set=" + scanSet(set) + ";type=ttl"
@@ -364,7 +368,7 @@ func (e *exporter) discoverNamespaceSets(ctx context.Context, n *as.Node, ns str
 // buildSetEntry resolves one discovered ns:set into its effectiveSet: fetch the
 // set's ttl histogram, overlay any monitor override on the discovery defaults,
 // and resolve its buckets.
-func (e *exporter) buildSetEntry(ctx context.Context, n *as.Node, ns, set string, defaultTTL int) (effectiveSet, error) {
+func (e *exporter) buildSetEntry(ctx context.Context, n infoNode, ns, set string, defaultTTL int) (effectiveSet, error) {
 	ovr := findOverride(e.config.Monitor, ns, set)
 	buckets := e.config.Service.DiscoveryDefaults.TTLBuckets
 	if ovr != nil && ovr.TTLBuckets != nil {

@@ -37,7 +37,7 @@ func localAddresses() (map[string]bool, error) {
 
 // Set counters include replicas. Use the current replication factor rather
 // than the configured target when estimating the local primary population.
-func estimateSetCount(ctx context.Context, n *as.Node, ns, set string) (int64, error) {
+func estimateSetCount(ctx context.Context, n infoNode, ns, set string) (int64, error) {
 	if set == "" {
 		// A static monitor with set: null scans the whole namespace.
 		return getCount(n, "master_objects", "namespace/"+ns)
@@ -68,7 +68,7 @@ func estimateSetCount(ctx context.Context, n *as.Node, ns, set string) (int64, e
 	return count / rf, nil
 }
 
-func getCount(n *as.Node, statKey, cmd string) (int64, error) {
+func getCount(n infoNode, statKey, cmd string) (int64, error) {
 	info, err := n.RequestInfo(as.NewInfoPolicy(), cmd)
 	if err != nil {
 		return 0, fmt.Errorf("request %s: %w", cmd, err)
@@ -153,9 +153,13 @@ func (e *exporter) scanOne(ctx context.Context, element monconf, hs *histSet) er
 	return nil
 }
 
+type metadataClient interface {
+	Operate(*as.WritePolicy, *as.Key, ...*as.Operation) (*as.Record, as.Error)
+}
+
 // A record reader is private to one scan, including its timeout settings.
 type recordReader struct {
-	client     *as.Client
+	client     metadataClient
 	operations []*as.Operation
 	policy     *as.WritePolicy
 }
