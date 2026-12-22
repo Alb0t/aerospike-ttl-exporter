@@ -36,21 +36,19 @@ func pickUnit(maxSec int) (unit string, modifier int) {
 
 // populatedRangeSec returns the seconds-range [minSec, maxSec) spanned by the
 // populated buckets of an Aerospike ttl histogram, given the per-bucket width.
-// ok is false when no bucket holds any records above the threshold.
+// ok is false when no bucket holds any records at or above the threshold.
 // outlierPct (0–100) sets the minimum percentage of total records a bucket must
 // hold to count as populated; buckets below this are treated as outlier noise.
 func populatedRangeSec(bucketWidthSec int, buckets []int64, outlierPct float64) (minSec, maxSec int, ok bool) {
-	var minCount int64
+	var total float64
 	if outlierPct > 0 {
-		var total int64
 		for _, c := range buckets {
-			total += c
+			total += float64(c)
 		}
-		minCount = int64(float64(total) * outlierPct / 100)
 	}
 	first, last := -1, -1
 	for i, c := range buckets {
-		if c <= minCount {
+		if c == 0 || 100*float64(c) < total*outlierPct {
 			continue
 		}
 		if first == -1 {

@@ -365,3 +365,18 @@ service:
 		t.Errorf("ttlBuckets.mode overwritten to %q", c.Service.DiscoveryDefaults.TTLBuckets.Mode)
 	}
 }
+
+func TestDuplicateMonitors(t *testing.T) {
+	for _, auto := range []bool{true, false} {
+		o := monconfOverride{Namespace: "test", Set: "same", TTLBuckets: &bucketConfig{Mode: "static", Static: []string{"5s"}}}
+		c := conf{Monitor: []monconfOverride{o, o}}
+		c.Service.AutoDiscover = auto
+		if err := c.validate(); err == nil || !strings.Contains(err.Error(), "duplicate monitor entry test:same") {
+			t.Errorf("auto=%t: %v", auto, err)
+		}
+		c.Monitor[1].Namespace = "other"
+		if err := c.validate(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

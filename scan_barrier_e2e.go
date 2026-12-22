@@ -31,7 +31,7 @@ func (scanBarrier) Fire(e *log.Entry) error {
 		if e.Data["queued"] != e.Data["capacity"] || e.Data["capacity"] == 0 {
 			return nil
 		}
-	} else if (set != "NULLSET" && set != "late") || e.Data["exported"] != 10 {
+	} else if (set != "NULLSET" && set != "late") || e.Data["inspected"] != 10 {
 		return nil
 	}
 	path := fmt.Sprintf("/tmp/pause-%s", set)

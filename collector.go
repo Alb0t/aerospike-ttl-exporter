@@ -314,7 +314,13 @@ func (c *conf) validate() error {
 	if s.AutoDiscover {
 		base = s.DiscoveryDefaults
 	}
+	seen := make(map[string]bool, len(c.Monitor))
 	for _, o := range c.Monitor {
+		key := nsSetKey(o.Namespace, o.Set)
+		if seen[key] {
+			return fmt.Errorf("duplicate monitor entry %s", key)
+		}
+		seen[key] = true
 		if err := o.resolve(base).validate(s.AutoDiscover); err != nil {
 			return fmt.Errorf("monitor entry %s:%s: %w", o.Namespace, o.Set, err)
 		}

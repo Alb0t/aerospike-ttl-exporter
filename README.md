@@ -137,8 +137,8 @@ Each dimension can be configured independently via `ttlCountsQuantileTargets`, `
 |--------|--------|-------------|
 | `scan_time_seconds` | `namespace`, `set` | Wall-clock seconds the most recent scan took. |
 | `scan_last_updated` | `namespace`, `set` | Unix epoch when the most recent scan finished. |
-| `min_ttl_seconds` | `namespace`, `set` | Lowest record TTL (seconds) observed in the most recent scan. Non-expirable records excluded. |
-| `max_ttl_seconds` | `namespace`, `set` | Highest record TTL (seconds) observed in the most recent scan. Non-expirable records excluded. |
+| `min_ttl_seconds` | `namespace`, `set` | Lowest record TTL (seconds) observed in the most recent scan. Absent when the last successful scan found no expirable records. |
+| `max_ttl_seconds` | `namespace`, `set` | Highest record TTL (seconds) observed in the most recent scan. Absent when the last successful scan found no expirable records. |
 
 ### Per-namespace gauges
 
@@ -309,6 +309,7 @@ sizeBuckets:
 
 Config is validated on load. Fatal startup errors for:
 
+- Duplicate monitor entries for the same namespace and set
 - Negative discovery bucket counts or padding, or outlier percentages outside 0–100
 - Non-finite, negative, duplicate or descending bucket boundaries
 - Invalid scan percentages (allowed values are -1 or 0–100), record caps below -1, or rates outside the nonnegative signed 32-bit range
@@ -360,7 +361,7 @@ Each entry targets one namespace/set. In auto-discovery mode they act as per-set
 | `set` | string | Set name. Use `null` for namespace-level scan (all records including null set). |
 | `recordCount` | int | Limit records inspected per scan, including permanent records. `-1` or `0` = no cap. |
 | `scanPercent` | float | Percentage of local primary records to scan. `0` or `-1` disables sampling. The smaller of the sample and `recordCount` limits both the SDK request and client processing. |
-| `reportCount` | int | Log progress every N exported records (when `verbose: true`). |
+| `reportCount` | int | Log progress every N inspected records (when `verbose: true`). |
 | `scanTotalTimeout` | string | Go duration (e.g. `20m`, `1h30s`). Total scan timeout. |
 | `scanSocketTimeout` | string | Per-socket timeout. |
 | `policyTotalTimeout` | string | Policy total timeout (for metadata reads). |

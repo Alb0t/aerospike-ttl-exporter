@@ -218,9 +218,11 @@ func (r *ttlRange) observe(ttlSec uint32) {
 }
 
 // publish writes the observed range to the gauges. When no expirable record was
-// seen it leaves the prior values untouched, avoiding a misleading 0.
+// seen, clear the old range. Only successful scans reach this point.
 func (r *ttlRange) publish(namespace, set string) {
 	if !r.seen {
+		minTTLGauge.DeleteLabelValues(namespace, set)
+		maxTTLGauge.DeleteLabelValues(namespace, set)
 		return
 	}
 	minTTLGauge.WithLabelValues(namespace, set).Set(float64(r.min))
@@ -352,9 +354,14 @@ type scanCounts struct {
 	inspected int // records pulled from the scan (incl. non-expirable)
 }
 
+type scanStream interface {
+	Results() <-chan *as.Result
+	Close() as.Error
+}
+
 // drainScan iterates one node's scan result set, feeding each record through
 // processRecord, and stops early once the effective sample or record limit is hit.
-func (r recordReader) drainScan(ctx context.Context, recs *as.Recordset, limit int64, element monconf, hs *histSet, observed *scanObservations, verbose bool) (scanCounts, error) {
+func (r recordReader) drainScan(ctx context.Context, recs scanStream, limit int64, element monconf, hs *histSet, observed *scanObservations, verbose bool) (scanCounts, error) {
 	var c scanCounts
 	results := recs.Results()
 	for {
@@ -373,9 +380,6 @@ func (r recordReader) drainScan(ctx context.Context, recs *as.Recordset, limit i
 			cancelScan(recs)
 			return c, ctx.Err()
 		}
-		if verbose && element.ReportCount > 0 && c.exported%element.ReportCount == 0 {
-			logrus.WithContext(ctx).WithFields(logrus.Fields{"namespace": element.Namespace, "set": element.Set, "exported": c.exported, "queued": len(results), "capacity": cap(results)}).Info("Scan progress")
-		}
 		if rec.Err != nil {
 			cancelScan(recs)
 			return c, rec.Err
@@ -389,6 +393,9 @@ func (r recordReader) drainScan(ctx context.Context, recs *as.Recordset, limit i
 		if expirable {
 			c.exported++
 		}
+		if verbose && element.ReportCount > 0 && c.inspected%element.ReportCount == 0 {
+			logrus.WithContext(ctx).WithFields(logrus.Fields{"namespace": element.Namespace, "set": element.Set, "inspected": c.inspected, "exported": c.exported, "queued": len(results), "capacity": cap(results)}).Info("Scan progress")
+		}
 		if limit > 0 && int64(c.inspected) >= limit {
 			logrus.Debug("Reached inspected record limit: ", limit)
 			cancelScan(recs)
@@ -401,7 +408,7 @@ func (r recordReader) drainScan(ctx context.Context, recs *as.Recordset, limit i
 // Close waits for the SDK's producers. A producer may already be blocked
 // enqueueing an error on the full results channel, so keep draining until
 // the producer closes it, then join the cancellation goroutine.
-func cancelScan(recs *as.Recordset) {
+func cancelScan(recs scanStream) {
 	done := make(chan struct{})
 	go func() { defer close(done); recs.Close() }()
 	for range recs.Results() {

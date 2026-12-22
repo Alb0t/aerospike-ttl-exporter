@@ -92,3 +92,53 @@ func TestRecordLimit(t *testing.T) {
 		}
 	}
 }
+
+type testStream struct {
+	records chan *as.Result
+	stopped bool
+}
+
+func (s *testStream) Results() <-chan *as.Result { return s.records }
+func (s *testStream) Close() as.Error            { s.stopped = true; return nil }
+
+func TestDrainScan(t *testing.T) {
+	permanent := &as.Result{Record: &as.Record{Expiration: as.TTLDontExpire}}
+	expiring := &as.Result{Record: &as.Record{Expiration: 500}}
+	failure := &as.Result{Err: as.ErrKeyNotFound}
+	for _, tc := range []struct {
+		name    string
+		records []*as.Result
+		limit   int64
+		want    scanCounts
+		err     error
+	}{
+		{"permanent counts toward cap", []*as.Result{permanent, expiring}, 1, scanCounts{inspected: 1}, nil},
+		{"mixed", []*as.Result{permanent, expiring}, 0, scanCounts{inspected: 2, exported: 1}, nil},
+		{"stream failure", []*as.Result{expiring, failure, permanent}, 0, scanCounts{inspected: 1, exported: 1}, as.ErrKeyNotFound},
+		{"shutdown", []*as.Result{expiring}, 0, scanCounts{}, context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.err == context.Canceled {
+				cancel()
+			}
+			stream := &testStream{records: make(chan *as.Result, len(tc.records))}
+			for _, rec := range tc.records {
+				stream.records <- rec
+			}
+			close(stream.records)
+			var observed scanObservations
+			got, err := (recordReader{}).drainScan(ctx, stream, tc.limit, monconf{}, &histSet{}, &observed, false)
+			if got != tc.want || err != tc.err {
+				t.Fatalf("got %+v, %v; want %+v, %v", got, err, tc.want, tc.err)
+			}
+			if observed.seen != (got.exported > 0) {
+				t.Error("TTL observations disagree with expiring count")
+			}
+			if stream.stopped != (tc.limit > 0 || tc.err != nil) || len(stream.records) != 0 {
+				t.Error("incorrect stream cancellation or incomplete drain")
+			}
+		})
+	}
+}

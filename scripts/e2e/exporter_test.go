@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -284,6 +285,39 @@ func TestExporter(t *testing.T) {
 	stopCold := start(t, cold)
 	initial := await(t, "first auto-fit scan", func(m snapshot) bool { return m[named.key("scan_last_updated")] > 0 })
 	initial.expect(t, named.key("size_bytes_quantiles_count"), 2)
+	// Every fitted bound must carry seconds and agree with the actual
+	// scanned TTLs, independently of the server's histogram resolution.
+	lo, hi := initial[mixed.key("min_ttl_seconds")], initial[mixed.key("max_ttl_seconds")]
+	edges := 0
+	for key, count := range initial {
+		if !strings.HasPrefix(key, "aerospike_ttl_expiry_count_hist_bucket{") {
+			continue
+		}
+		_, rest, ok := strings.Cut(key, `le="`)
+		if !ok {
+			continue
+		}
+		le, _, _ := strings.Cut(rest, `"`)
+		if le == "+Inf" || key != mixed.key("expiry_count_hist_bucket", "ttlUnit", "seconds", "le", le) {
+			continue
+		}
+		bound, err := strconv.ParseFloat(le, 64)
+		check(t, err)
+		want := 0.0
+		if bound >= lo {
+			want++
+		}
+		if bound >= hi {
+			want++
+		}
+		if count != want {
+			t.Errorf("auto bucket %s = %v, want %v", key, count, want)
+		}
+		edges++
+	}
+	if edges != 11 || lo < 1100 || hi < 3500 {
+		t.Fatalf("unexpected auto-fit bounds: %d edges, TTL range %v..%v", edges, lo, hi)
+	}
 	stopCold(syscall.SIGTERM)
 	stop := start(t, "discovery.yaml")
 	m := await(t, "both namespaces", func(m snapshot) bool {
@@ -299,6 +333,20 @@ func TestExporter(t *testing.T) {
 	}
 	m.absent(t, other, "size_bytes_", "expiry_bytes_", "expiry_count_quantiles", "quantile_last_refresh")
 	m.absent(t, late, "")
+	// A successful permanent-only scan clears both extrema. The outage
+	// check below separately ensures a failed scan leaves them intact.
+	put(t, c, "other", "mixed", "only", as.TTLDontExpire, 16)
+	m = await(t, "cleared TTL range", func(m snapshot) bool {
+		_, present := m[other.key("min_ttl_seconds")]
+		return !present && m[other.key("scan_last_updated")] > 0
+	})
+	m.absent(t, other, "min_ttl_seconds", "max_ttl_seconds")
+	put(t, c, "other", "mixed", "only", 900, 16)
+	m = await(t, "restored TTL range", func(m snapshot) bool { return m[other.key("min_ttl_seconds")] > 0 })
+	m.expect(t, other.key("max_ttl_seconds"), m[other.key("min_ttl_seconds")])
+	if m[other.key("min_ttl_seconds")] > 901 {
+		t.Fatal("stale range after TTL restored")
+	}
 	// The synthetic NULLSET disappears as soon as its last record is deleted.
 	// Named set metadata persists until a cold restart.
 	null := series{"test", "NULLSET"}
@@ -430,5 +478,33 @@ func TestBusyDiscovery(t *testing.T) {
 			}
 			t.Fatal("did not complete scans in both namespaces during writes")
 		})
+	}
+}
+
+func TestPermanentProgress(t *testing.T) {
+	if os.Getenv("TTL_E2E_DISPOSABLE") != "1" {
+		t.Skip("requires disposable server")
+	}
+	c := connect(t)
+	for i := range 25 {
+		put(t, c, "test", "progress", fmt.Sprint(i), as.TTLDontExpire, 8)
+	}
+	config := t.TempDir() + "/progress.yaml"
+	check(t, os.WriteFile(config, []byte(`service: {verbose: true}
+monitor:
+  - namespace: test
+    set: progress
+    reportCount: 10
+    ttlBuckets: {mode: static, static: [600s]}
+`), 0600))
+	_, log, stop := launch(t, config)
+	s := series{"test", "progress"}
+	await(t, "permanent record scan", func(m snapshot) bool { return m[s.key("scan_last_updated")] > 0 })
+	stop(syscall.SIGTERM)
+	data, err := os.ReadFile(log)
+	check(t, err)
+	lines := string(data)
+	if strings.Count(lines, "Scan progress") != 2 || !strings.Contains(lines, "inspected=10") || !strings.Contains(lines, "inspected=20") {
+		t.Fatal("expected progress only at inspected records 10 and 20")
 	}
 }

@@ -507,3 +507,15 @@ func TestIncludeSetless(t *testing.T) {
 		})
 	}
 }
+
+func TestOutlierInclusiveMinimum(t *testing.T) {
+	for _, tc := range []struct {
+		pct  float64
+		want bool
+	}{{0, true}, {50, true}, {50.1, false}} {
+		lo, hi, ok := populatedRangeSec(30, []int64{0, 5, 5, 0}, tc.pct)
+		if ok != tc.want || ok && (lo != 30 || hi != 90) {
+			t.Errorf("threshold %v: [%d,%d) populated=%t", tc.pct, lo, hi, ok)
+		}
+	}
+}

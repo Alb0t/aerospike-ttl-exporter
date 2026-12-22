@@ -76,6 +76,21 @@ func TestPKI(t *testing.T) {
 	m.expect(t, s.key("expiry_count_hist_count", "ttlUnit", "seconds"), 1)
 	stop(syscall.SIGTERM)
 
+	for _, tc := range []struct{ name, from, to, want string }{
+		{"invalid-client-certificate", "/tmp/reader.pem", "/tmp/bad.pem", "load Aerospike client certificate and key"},
+		{"unreachable-port", "4333", "1", "connect to Aerospike"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			check(t, os.WriteFile("/tmp/bad.pem", []byte("invalid certificate"), 0600))
+			ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+			defer cancel()
+			cfg := configFile(t, strings.Replace(service, tc.from, tc.to, 1), "")
+			out, err := exec.CommandContext(ctx, "/tmp/exporter", "-configFile", cfg).CombinedOutput()
+			if err == nil || ctx.Err() != nil || !strings.Contains(string(out), tc.want) {
+				t.Fatalf("expected failure %s: %v %s", tc.want, err, out)
+			}
+		})
+	}
 	// A valid certificate from the same CA with no corresponding Aerospike user.
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
