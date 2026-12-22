@@ -6,13 +6,38 @@
 # Gates the release on a clean tree, gofmt, vet, and tests; refuses to reuse an
 # existing tag; pushes the tag; then runs goreleaser.
 #
-# Usage: scripts/release.sh vX.Y.Z
+# Usage: scripts/release.sh vX.Y.Z | --snapshot
 set -euo pipefail
 
-vers="${1:?usage: scripts/release.sh vX.Y.Z}"
-[[ "${vers}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "version must look like vX.Y.Z, got '${vers}'"; exit 1; }
-
+vers="${1:?usage: scripts/release.sh vX.Y.Z | --snapshot}"
 cd "$(cd "$(dirname "$0")/.." && pwd)" # repo root
+
+# Keep Git and SSH on the host. Cache the Go toolchain and builds across runs.
+container=(docker run --rm -v "$PWD:/src" -w /src
+  -v ttl-go:/go/pkg/mod -v ttl-build:/root/.cache/go-build
+  -e GOTOOLCHAIN=auto --entrypoint sh)
+image=goreleaser/goreleaser:v2.12.7
+
+check_release() {
+  "${container[@]}" "$image" -ec '
+    git config --global --add safe.directory /src
+    unformatted=$("$(go env GOROOT)/bin/gofmt" -l .)
+    [ -z "$unformatted" ] || { echo "gofmt needed: $unformatted"; exit 1; }
+    go vet ./...
+    go test ./...
+    goreleaser check
+  '
+}
+
+if [[ "$vers" == --snapshot ]]; then
+  check_release
+  "${container[@]}" "$image" -ec '
+    git config --global --add safe.directory /src
+    goreleaser release --snapshot --clean
+  '
+  exit 0
+fi
+[[ "$vers" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "expected vX.Y.Z"; exit 1; }
 
 [[ -z "$(git status --porcelain)" ]] || { echo "working tree dirty — commit or stash first"; exit 1; }
 
@@ -30,9 +55,12 @@ if [[ -n "${existing_tags}" ]]; then
   echo "HEAD already tagged: ${existing_tags//$'\n'/ }— bump a commit first"
   exit 1
 fi
-unformatted="$(gofmt -l .)"; [[ -z "${unformatted}" ]] || { echo "gofmt needed: ${unformatted}"; exit 1; }
-go vet ./...
-go test ./...
+check_release
+[[ -z "$(git status --porcelain)" ]] || { echo "working tree changed during checks"; exit 1; }
+if [[ -z "${GITHUB_TOKEN:-}" ]]; then
+  GITHUB_TOKEN=$(gh auth token) || { echo "Set GITHUB_TOKEN or log in with gh"; exit 1; }
+fi
+export GITHUB_TOKEN
 
 git rev-parse "refs/tags/${vers}" >/dev/null 2>&1 && { echo "tag ${vers} already exists — bump the version"; exit 1; }
 
@@ -41,4 +69,7 @@ read -rp "release ${vers} from $(git rev-parse --short HEAD)? [y/N] " ans
 
 git tag -a "${vers}" -m "${vers}"
 git push origin "${vers}"
-goreleaser release --clean
+"${container[@]}" -e GITHUB_TOKEN "$image" -ec '
+  git config --global --add safe.directory /src
+  goreleaser release --clean
+'
