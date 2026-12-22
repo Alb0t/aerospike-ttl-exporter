@@ -2,7 +2,7 @@ package main
 
 import (
 	"os"
-	"os/exec"
+
 	"path/filepath"
 	"strings"
 	"testing"
@@ -10,36 +10,25 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// TestExampleConfigsValid decodes and validates every examples/*.yaml so a
-// malformed or drifted example fails CI instead of a user's startup. validate()
-// log.Fatals on bad config (os.Exit), so it runs in a subprocess per file; a
-// non-zero exit means that example is broken.
 func TestExampleConfigsValid(t *testing.T) {
 	files, err := filepath.Glob("examples/*.yaml")
 	if err != nil || len(files) == 0 {
-		t.Fatalf("no example configs found (glob err=%v)", err)
-	}
-	if os.Getenv("GO_TEST_SUBPROCESS") == "1" {
-		var c conf
-		raw, rerr := os.ReadFile(os.Getenv("EXAMPLE_FILE"))
-		if rerr != nil {
-			os.Exit(1)
-		}
-		dec := yaml.NewDecoder(strings.NewReader(string(raw)))
-		dec.KnownFields(true)
-		if dec.Decode(&c) != nil {
-			os.Exit(1)
-		}
-		c.setDefaults()
-		c.validate() // fatals (os.Exit) on invalid config
-		return
+		t.Fatal("missing examples", err)
 	}
 	for _, f := range files {
 		t.Run(f, func(t *testing.T) {
-			cmd := exec.Command(os.Args[0], "-test.run=^TestExampleConfigsValid$")
-			cmd.Env = append(os.Environ(), "GO_TEST_SUBPROCESS=1", "EXAMPLE_FILE="+f)
-			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Errorf("%s failed validation:\n%s", f, out)
+			var c conf
+			raw, err := os.ReadFile(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dec := yaml.NewDecoder(strings.NewReader(string(raw)))
+			dec.KnownFields(true)
+			if err := dec.Decode(&c); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.validate(); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}
@@ -183,7 +172,9 @@ func TestValidateNormalizesUnsetDiscoveryRecordcount(t *testing.T) {
 	var c conf
 	c.Service.AutoDiscover = true
 	c.Service.DiscoveryBucketCount = 10
-	c.validate()
+	if err := c.validate(); err != nil {
+		t.Fatal(err)
+	}
 	if c.Service.DiscoveryDefaults.Recordcount != -1 {
 		t.Errorf("unset discovery recordCount = %d, want -1 (no cap)", c.Service.DiscoveryDefaults.Recordcount)
 	}
@@ -195,100 +186,40 @@ func TestValidateKeepsExplicitDiscoveryRecordcount(t *testing.T) {
 	c.Service.AutoDiscover = true
 	c.Service.DiscoveryBucketCount = 10
 	c.Service.DiscoveryDefaults.Recordcount = 500
-	c.validate()
+	if err := c.validate(); err != nil {
+		t.Fatal(err)
+	}
 	if c.Service.DiscoveryDefaults.Recordcount != 500 {
 		t.Errorf("explicit discovery recordCount = %d, want 500", c.Service.DiscoveryDefaults.Recordcount)
 	}
 }
 
-// runSubprocessTest re-runs a single test function in a subprocess so
-// log.Fatal (which calls os.Exit) can be caught without killing the parent.
-// Returns combined stderr+stdout and whether the subprocess exited non-zero.
-func runSubprocessTest(t *testing.T, testName string) (string, bool) {
-	t.Helper()
-	cmd := exec.Command(os.Args[0], "-test.run=^"+testName+"$")
-	cmd.Env = append(os.Environ(), "GO_TEST_SUBPROCESS=1")
-	out, err := cmd.CombinedOutput()
-	return string(out), err != nil
-}
-
-func TestValidateFatalsSizeHistEnabledWithoutMode(t *testing.T) {
-	if os.Getenv("GO_TEST_SUBPROCESS") == "1" {
+func TestRejectInvalidConfig(t *testing.T) {
+	for _, tc := range []struct{ field, want string }{
+		{"sizeHistogramEnabled: true", "sizeHistogramEnabled requires"},
+		{"ttlBuckets: {mode: auto, scale: bogus}", "unknown scale"},
+		{"ttlBuckets: {mode: linear, scale: exponential}", "only applies"},
+		{"ttlBuckets: {mode: static, static: ['']}", "missing bucket"},
+		{"ttlBuckets: {mode: static, static: [1d,1d]}", "increasing"},
+		{"ttlBuckets: {mode: static, static: [1d,1h]}", "invalid boundary"},
+		{"ttlBuckets: {mode: static, static: [NaNs]}", "invalid boundary"},
+		{"sizeBuckets: {mode: static, static: [20,5]}", "increasing"},
+		{"sizeBuckets: {mode: static, static: [+Inf]}", "invalid boundary"},
+		{"sizeBuckets: {mode: linear, start: 1, width: 0, count: 2}", "positive"},
+		{"quantileTargets: [.nan]", "quantile"},
+		{"scanPercent: .nan", "scanPercent"},
+		{"scanPercent: 101", "scanPercent"},
+		{"recordCount: -2", "recordCount"},
+		{"recordsPerSecond: -1", "recordsPerSecond"},
+		{"policySocketTimeout: broken", "monitor entry test:foo: policySocketTimeout"},
+	} {
 		var c conf
-		c.Service.AutoDiscover = true
-		c.Service.DiscoveryBucketCount = 10
-		c.Service.DiscoveryDefaults.SizeHistogramEnabled = true
-		c.validate()
-		return
-	}
-	out, failed := runSubprocessTest(t, "TestValidateFatalsSizeHistEnabledWithoutMode")
-	if !failed {
-		t.Fatal("expected fatal exit when sizeHistogramEnabled=true with no sizeBuckets mode")
-	}
-	if !strings.Contains(out, "sizeHistogramEnabled requires sizeBuckets") {
-		t.Errorf("unexpected fatal message: %s", out)
-	}
-}
-
-func TestValidateFatalsUnknownTTLScale(t *testing.T) {
-	if os.Getenv("GO_TEST_SUBPROCESS") == "1" {
-		var c conf
-		c.Service.AutoDiscover = true
-		c.Service.DiscoveryBucketCount = 10
-		c.Service.DiscoveryDefaults.TTLBuckets = bucketConfig{Mode: "auto", Scale: "bogus"}
-		c.validate()
-		return
-	}
-	out, failed := runSubprocessTest(t, "TestValidateFatalsUnknownTTLScale")
-	if !failed {
-		t.Fatal("expected fatal exit on unknown ttlBuckets scale")
-	}
-	if !strings.Contains(out, "unknown scale") {
-		t.Errorf("unexpected fatal message: %s", out)
-	}
-}
-
-func TestValidateFatalsScaleOnNonAutoMode(t *testing.T) {
-	if os.Getenv("GO_TEST_SUBPROCESS") == "1" {
-		var c conf
-		c.Service.AutoDiscover = true
-		c.Service.DiscoveryBucketCount = 10
-		// scale only applies to mode=auto; pairing it with linear is a config error.
-		c.Service.DiscoveryDefaults.TTLBuckets = bucketConfig{
-			Mode: "linear", Start: "1d", Width: "1d", Count: 3, Scale: "exponential",
+		if err := yaml.Unmarshal([]byte("service: {autoDiscover: true}\nmonitor: [{namespace: test, set: foo, "+tc.field+"}]"), &c); err != nil {
+			t.Fatal(err)
 		}
-		c.validate()
-		return
-	}
-	out, failed := runSubprocessTest(t, "TestValidateFatalsScaleOnNonAutoMode")
-	if !failed {
-		t.Fatal("expected fatal exit when scale set on a non-auto mode")
-	}
-	if !strings.Contains(out, "only applies to mode=auto") {
-		t.Errorf("unexpected fatal message: %s", out)
-	}
-}
-
-func TestValidateFatalsSizeHistOverrideWithoutMode(t *testing.T) {
-	if os.Getenv("GO_TEST_SUBPROCESS") == "1" {
-		en := true
-		var c conf
-		c.Service.AutoDiscover = true
-		c.Service.DiscoveryBucketCount = 10
-		c.Monitor = []monconfOverride{{
-			Namespace:            "ns1",
-			Set:                  "s1",
-			SizeHistogramEnabled: &en,
-		}}
-		c.validate()
-		return
-	}
-	out, failed := runSubprocessTest(t, "TestValidateFatalsSizeHistOverrideWithoutMode")
-	if !failed {
-		t.Fatal("expected fatal exit when override enables sizeHistogramEnabled with no sizeBuckets mode")
-	}
-	if !strings.Contains(out, "enables sizeHistogramEnabled but has no sizeBuckets mode") {
-		t.Errorf("unexpected fatal message: %s", out)
+		if err := c.validate(); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: got %v, want %s", tc.field, err, tc.want)
+		}
 	}
 }
 
@@ -300,14 +231,18 @@ func TestValidatePassesSizeHistWithMode(t *testing.T) {
 	c.Service.DiscoveryDefaults.SizeBuckets = bucketConfig{
 		Mode: "exponential", Min: "1", Max: "8389000", Count: 10,
 	}
-	c.validate()
+	if err := c.validate(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestValidatePassesSizeHistDisabled(t *testing.T) {
 	var c conf
 	c.Service.AutoDiscover = true
 	c.Service.DiscoveryBucketCount = 10
-	c.validate()
+	if err := c.validate(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestStrictDecodeRejectsStaleKeys(t *testing.T) {
@@ -428,20 +363,5 @@ service:
 	}
 	if c.Service.DiscoveryDefaults.TTLBuckets.Mode != "linear" {
 		t.Errorf("ttlBuckets.mode overwritten to %q", c.Service.DiscoveryDefaults.TTLBuckets.Mode)
-	}
-}
-
-func TestRejectInvalidMonitorTimeoutAtStartup(t *testing.T) {
-	if os.Getenv("GO_TEST_SUBPROCESS") == "1" {
-		var c conf
-		if err := yaml.Unmarshal([]byte("service: {autoDiscover: true}\nmonitor: [{namespace: test, set: foo, policySocketTimeout: broken}]"), &c); err != nil {
-			t.Fatal(err)
-		}
-		c.validate()
-		return
-	}
-	out, failed := runSubprocessTest(t, t.Name())
-	if !failed || !strings.Contains(out, "monitor entry test:foo: policySocketTimeout") {
-		t.Fatalf("expected startup rejection with monitor and field, got %s", out)
 	}
 }

@@ -16,11 +16,23 @@ import (
 // indistinguishable from an absent label, so we use an explicit sentinel.
 const NullSet = "NULLSET"
 
+// Named sets matching the reserved label gain one leading tilde. Escaping
+// the entire family (~NULLSET, ~~NULLSET, ...) keeps this mapping reversible.
+func namedSetLabel(raw string) string {
+	if strings.TrimLeft(raw, "~") == NullSet {
+		return "~" + raw
+	}
+	return raw
+}
+
 // scanSet returns the Aerospike set name to pass to the client.  NullSet is
 // mapped back to "" because the Aerospike client treats "" as "no set filter".
 func scanSet(set string) string {
 	if set == NullSet {
 		return ""
+	}
+	if strings.TrimLeft(set, "~") == NullSet {
+		return set[1:]
 	}
 	return set
 }
@@ -188,12 +200,12 @@ func discoverDefaultTTL(ctx context.Context, n *as.Node, ns string) (int, error)
 	return ttl, nil
 }
 
-// discoverTTLHistogram fetches the ttl-type histogram for a set. An empty set
-// name selects the namespace-level histogram (used for the null set).
+// discoverTTLHistogram fetches the ttl-type histogram for a set. The NULLSET
+// label selects the namespace-level histogram (used for the null set).
 func discoverTTLHistogram(ctx context.Context, n *as.Node, ns, set string) (bucketWidthSec int, buckets []int64, err error) {
 	cmd := "histogram:namespace=" + ns + ";type=ttl"
 	if set != NullSet {
-		cmd = "histogram:namespace=" + ns + ";set=" + set + ";type=ttl"
+		cmd = "histogram:namespace=" + ns + ";set=" + scanSet(set) + ";type=ttl"
 	}
 	raw, err := reqInfo(ctx, n, cmd)
 	if err != nil {
@@ -202,22 +214,39 @@ func discoverTTLHistogram(ctx context.Context, n *as.Node, ns, set string) (buck
 	return parseTTLHistogram(raw)
 }
 
-// runDiscovery performs one full discovery pass: enumerate namespaces and sets,
+// Retry incomplete passes without waiting for the full refresh interval.
+// At startup the first successful pass triggers the initial scan immediately.
+func (e *exporter) runDiscovery(ctx context.Context) {
+	retryDiscovery(ctx, time.Second, min(30*time.Second, time.Duration(e.config.Service.DiscoveryIntervalSecs)*time.Second), e.discover)
+}
+
+func retryDiscovery(ctx context.Context, delay, limit time.Duration, pass func(context.Context) bool) {
+	for ctx.Err() == nil && !pass(ctx) {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+			delay = min(delay*2, limit)
+		}
+	}
+}
+
+// discover performs one full discovery pass: enumerate namespaces and sets,
 // read each set's default-ttl and ttl histogram, build the effective set list
 // (applying defaults + per-set overrides), reconcile the collector registry,
 // and atomically publish the list for the scan runner. It is the scheduled
 // discovery tick and is also run once synchronously at startup.
-func (e *exporter) runDiscovery(ctx context.Context) {
+func (e *exporter) discover(ctx context.Context) bool {
 	n := e.localNode()
 	if n == nil {
 		logrus.Error("Discovery: did not find local node, skipping pass")
-		return
+		return false
 	}
 
 	namespaces, err := discoverNamespaces(ctx, n)
 	if err != nil {
 		logrus.Error("Discovery: failed to list namespaces:", err)
-		return
+		return false
 	}
 
 	var sets []effectiveSet
@@ -226,13 +255,13 @@ func (e *exporter) runDiscovery(ctx context.Context) {
 		ttl, err := discoverDefaultTTL(ctx, n, ns)
 		if err != nil {
 			logrus.Errorf("Discovery: default-ttl lookup failed for %s: %v", ns, err)
-			return
+			return false
 		}
 		defaults[ns] = ttl
 		nsSets, err := e.discoverNamespaceSets(ctx, n, ns, ttl)
 		if err != nil {
 			logrus.Errorf("Discovery: pass aborted (keeping previous registry): %v", err)
-			return
+			return false
 		}
 		sets = append(sets, nsSets...)
 	}
@@ -243,6 +272,7 @@ func (e *exporter) runDiscovery(ctx context.Context) {
 	}
 	e.registry.reconcile(sets)
 	logrus.Infof("Discovery: reconciled %d set(s) across %d namespace(s)", len(sets), len(namespaces))
+	return true
 }
 
 // discoverNamespaceSets builds the effective set list for one namespace: every
@@ -262,6 +292,9 @@ func (e *exporter) discoverNamespaceSets(ctx context.Context, n *as.Node, ns str
 	setless, err := setlessCount(ctx, n, ns, setNames)
 	if err != nil {
 		return nil, err
+	}
+	for i, name := range setNames {
+		setNames[i] = namedSetLabel(name)
 	}
 	if setless > 0 {
 		setNames = append(setNames, NullSet)
@@ -284,13 +317,19 @@ func (e *exporter) discoverNamespaceSets(ctx context.Context, n *as.Node, ns str
 // set's ttl histogram, overlay any monitor override on the discovery defaults,
 // and resolve its buckets.
 func (e *exporter) buildSetEntry(ctx context.Context, n *as.Node, ns, set string, defaultTTL int) (effectiveSet, error) {
-	width, hist, err := discoverTTLHistogram(ctx, n, ns, set)
-	if err != nil {
-		return effectiveSet{}, fmt.Errorf("ttl histogram failed for %s:%s: %w", ns, set, err)
-	}
 	ovr := findOverride(e.config.Monitor, ns, set)
-	if ovr != nil {
-		logrus.Debugf("Discovery: %s:%s — found monitor override (ttlBuckets=%+v)", ns, set, ovr.TTLBuckets)
+	buckets := e.config.Service.DiscoveryDefaults.TTLBuckets
+	if ovr != nil && ovr.TTLBuckets != nil {
+		buckets = *ovr.TTLBuckets
+	}
+	var width int
+	var hist []int64
+	if buckets.automatic() {
+		var err error
+		width, hist, err = discoverTTLHistogram(ctx, n, ns, set)
+		if err != nil {
+			return effectiveSet{}, fmt.Errorf("ttl histogram failed for %s:%s: %w", ns, set, err)
+		}
 	}
 	paddingPct := e.config.Service.DiscoveryRangePaddingPct
 	outlierPct := e.config.Service.DiscoveryOutlierPct
@@ -403,6 +442,9 @@ func parseTTLHistogram(raw string) (bucketWidthSec int, buckets []int64, err err
 		return 0, nil, fmt.Errorf("bad bucket-width %q: %w", widthStr, err)
 	}
 
+	if bucketWidthSec <= 0 {
+		return 0, nil, fmt.Errorf("invalid bucket width %d", bucketWidthSec)
+	}
 	bucketsStr, ok := fields["buckets"]
 	if !ok || bucketsStr == "" {
 		return 0, nil, fmt.Errorf("ttl histogram missing buckets: %q", raw)
@@ -411,6 +453,9 @@ func parseTTLHistogram(raw string) (bucketWidthSec int, buckets []int64, err err
 		n, perr := strconv.ParseInt(c, 10, 64)
 		if perr != nil {
 			return 0, nil, fmt.Errorf("bad bucket count %q: %w", c, perr)
+		}
+		if n < 0 {
+			return 0, nil, fmt.Errorf("negative bucket count %d", n)
 		}
 		buckets = append(buckets, n)
 	}

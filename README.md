@@ -223,7 +223,7 @@ Most operational fields have sensible built-in defaults — see the table below.
 | `aerospikeAddr` | `127.0.0.1` | |
 | `aerospikePort` | `3000` | |
 | `frequencySecs` | `300` | 5 minutes |
-| `discoveryIntervalSecs` | `10800` | 3 hours; falls back to `frequencySecs` if set to `<= 0` |
+| `discoveryIntervalSecs` | `10800` | 3 hours by default |
 | `discoveryBucketCount` | `10` | |
 | `scanTotalTimeout` | `5m` | Static and discovery modes |
 | `scanSocketTimeout` | `5m` | Static and discovery modes |
@@ -248,14 +248,16 @@ The exporter asks Aerospike which namespaces and sets exist, reads each set's TT
 
 1. Enumerates namespaces (`namespaces` info command) and the sets in each (`sets/<ns>`).
 2. For each namespace, checks for set-less records (the "null set") by comparing namespace total objects to the sum of per-set objects. If set-less records exist, a synthetic null-set entry is added (scanned with a server-side filter to count only set-less records).
-3. Reads each namespace's `default-ttl` and each set's TTL histogram (`histogram:namespace=<ns>;set=<set>;type=ttl`).
+3. Reads each namespace's `default-ttl` and, only for automatically fitted buckets, the set's TTL histogram (`histogram:namespace=<ns>;set=<set>;type=ttl`).
 4. Fits histogram buckets to the observed min/max populated TTL (buckets holding less than `discoveryOutlierPct` percent of the set's records are ignored as outlier noise). `discoveryBucketCount` sets the number of bins; `n+1` edges span `[minTTL, maxTTL]` inclusive so the densest top TTLs land in a real bucket, not `+Inf`. Spacing is **linear** by default; set `ttlBuckets.scale: exponential` (auto mode only) for geometric spacing when TTLs are heavily skewed.
 5. `discoveryRangePaddingPct` extends each fitted top edge by that percentage. Aerospike's TTL histogram rescales dynamically, so between discovery passes the live max TTL can drift above the observed max and spill into `+Inf`; padding leaves headroom. Pair with a short `discoveryIntervalSecs` to re-fit before drift grows large.
 6. Picks the display unit from the magnitude of the observed max TTL: `>2d → days`, `>2h → hours`, else `seconds`, then **quantizes** the fitted range to whole display units. Sub-unit drift between passes leaves the edges byte-identical, so the collector signature is unchanged and no resetting rebuild happens.
 
-**Scheduling:** Discovery runs on its own interval (`discoveryIntervalSecs`, defaults to `frequencySecs`) independent of the scan cadence. It runs once synchronously at startup so metrics are populated before the first scan, then periodically. Only unregisters/re-registers collectors when the computed bucket signature actually changes — no churn when the distribution is stable.
+**Scheduling:** Discovery runs on its own interval (`discoveryIntervalSecs`, defaults to three hours) independent of the scan cadence. It runs once synchronously at startup so metrics are populated before the first scan, then periodically. Only unregisters/re-registers collectors when the computed bucket signature actually changes — no churn when the distribution is stable.
 
-**Resilience:** Each info command retries with exponential backoff (500ms → 4s) for up to 30 seconds. If any call fails after the retry window, the entire discovery pass is skipped and the previous registry is kept — a transient blip won't prune healthy sets. Object-count reads for the null-set check skip retries and abort the pass immediately on failure.
+**Resilience:** Each info command retries with exponential backoff (500ms → 4s) for up to 30 seconds. If any call fails after the retry window, the entire discovery pass is skipped and the previous registry is kept — a transient blip won't prune healthy sets. Object-count reads for the null-set check skip retries and abort the pass immediately on failure. Incomplete passes retry after one second with exponential backoff capped at the smaller of 30 seconds and the discovery interval. The initial scan starts after the first successful pass.
+
+**Set names** use the same representation in monitor entries and Prometheus labels. `NULLSET` selects setless records. To reference a real set named `NULLSET`, use `~NULLSET`. For names consisting of leading tildes followed by `NULLSET`, add one more tilde. Other names are unchanged. A static monitor with YAML `set: null` scans the whole namespace.
 
 **Pruning:** Sets that no longer exist on the Aerospike node are dropped from the registry, and their gauge series (`min_ttl_seconds`, `max_ttl_seconds`, `scan_time_seconds`, `scan_last_updated`) are deleted. The per-namespace `default_ttl_seconds` gauge is deleted once no sets survive in that namespace.
 
@@ -305,11 +307,13 @@ sizeBuckets:
 
 Config is validated on load. Fatal startup errors for:
 
-- `discoveryBucketCount <= 0` when `autoDiscover: true`
+- Negative discovery bucket counts or padding, or outlier percentages outside 0–100
+- Non-finite, negative, duplicate or descending bucket boundaries
+- Invalid scan percentages (allowed values are -1 or 0–100), record caps below -1, or rates outside the nonnegative signed 32-bit range
 - `mode: auto` on `sizeBuckets`
 - `mode: static` with empty list
 - `mode: linear` missing `start`, `width`, or `count <= 0`
-- `mode: exponential` with `min <= 0`, `max <= min`, or `count <= 0`
+- `mode: exponential` with `min <= 0`, `max <= min`, or `count < 2`
 - `sizeHistogramEnabled: true` without a `sizeBuckets` mode
 - `autoDiscover: false` with any `monitor:` entry missing an explicit `ttlBuckets` mode (or using `auto`/empty)
 - `quantileTargets`, `ttlCountsQuantileTargets`, `sizeQuantileTargets`, or `ttlBytesQuantileTargets` with values outside `(0, 1)`

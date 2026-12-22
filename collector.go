@@ -4,13 +4,13 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"strconv"
+
 	"strings"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
-	log "github.com/sirupsen/logrus"
 	"gopkg.in/yaml.v3"
+	"math"
 )
 
 // buildVersion and buildCommit are injected at release time by goreleaser
@@ -122,7 +122,7 @@ type serviceConf struct {
 // histograms (expiry_count_hist/expiry_bytes_hist) and the size histogram (size_bytes_hist).
 // Mode selects the strategy; the other fields supply that strategy's inputs.
 // Min/Max/Start/Width are strings so TTL values can carry a d/h/s suffix
-// (parsed via parseTimeValues); for size buckets they are numeric strings
+// (parsed by bucketConfig.resolve); for size buckets they are numeric strings
 // parsed as float64 (raw bytes).
 type bucketConfig struct {
 	Mode   string   `yaml:"mode"`
@@ -227,17 +227,17 @@ func setIfPresent[T any](dst, src *T) {
 	}
 }
 
-func (c *conf) setConf() {
+func (c *conf) setConf() error {
 	yamlFile, err := os.ReadFile(*configFile)
 	if err != nil {
-		log.Fatal("Failed to read configfile: ", *configFile)
+		return fmt.Errorf("read %s: %w", *configFile, err)
 	}
 	dec := yaml.NewDecoder(strings.NewReader(string(yamlFile)))
 	dec.KnownFields(true)
 	if err := dec.Decode(c); err != nil {
-		log.Fatalf("Failed to unmarshal configfile %s: %v (if you see an unknown field, check the Migration section in README.md — countsHistogramEnabled→ttlCountsHistogramEnabled, kbyteHistogramEnabled→ttlBytesHistogramEnabled)", *configFile, err)
+		return fmt.Errorf("Failed to unmarshal configfile %s: %v (if you see an unknown field, check the Migration section in README.md — countsHistogramEnabled→ttlCountsHistogramEnabled, kbyteHistogramEnabled→ttlBytesHistogramEnabled)", *configFile, err)
 	}
-	c.validate()
+	return c.validate()
 }
 
 func setDefault[T comparable](dst *T, val T) {
@@ -298,150 +298,63 @@ func (c *conf) setDefaults() {
 	setDefault(&d.TTLBuckets.Mode, "auto")
 }
 
-// validate fatals on any malformed bucketConfig in the discovery defaults or in
-// the per-set monitor overrides. Bad config is unrecoverable, matching the
-// exporter's existing fail-fast behavior on startup.
-func (c *conf) validate() {
+func (c *conf) validate() error {
 	c.setDefaults()
-	base := staticDefaults()
-	if c.Service.AutoDiscover {
-		base = c.Service.DiscoveryDefaults
+	s := &c.Service
+	if s.DiscoveryBucketCount <= 0 || s.DiscoveryRangePaddingPct < 0 || !(s.DiscoveryOutlierPct >= 0 && s.DiscoveryOutlierPct <= 100) {
+		return fmt.Errorf("invalid discovery bucket count, range padding or outlier percentage")
 	}
-	if _, err := c.Service.DiscoveryDefaults.timeouts(); err != nil {
-		log.Fatalf("discoveryDefaults: %v", err)
+	if s.AutoDiscover && s.DiscoveryDefaults.Recordcount == 0 {
+		s.DiscoveryDefaults.Recordcount = -1
+	}
+	if err := s.DiscoveryDefaults.validate(true); err != nil {
+		return fmt.Errorf("discoveryDefaults: %w", err)
+	}
+	base := staticDefaults()
+	if s.AutoDiscover {
+		base = s.DiscoveryDefaults
 	}
 	for _, o := range c.Monitor {
-		m := o.resolve(base)
-		if _, err := m.timeouts(); err != nil {
-			log.Fatalf("monitor entry %s:%s: %v", m.Namespace, m.Set, err)
+		if err := o.resolve(base).validate(s.AutoDiscover); err != nil {
+			return fmt.Errorf("monitor entry %s:%s: %w", o.Namespace, o.Set, err)
 		}
 	}
-	// discoveryBucketCount is the bin count fitBuckets divides the fitted range
-	// by; 0 would be a divide-by-zero producing a single degenerate +Inf bucket.
-	if c.Service.AutoDiscover && c.Service.DiscoveryBucketCount <= 0 {
-		log.Fatal("autoDiscover requires discoveryBucketCount > 0")
-	}
-	// Normalize an omitted cap to the documented unlimited sentinel.
-	if c.Service.AutoDiscover && c.Service.DiscoveryDefaults.Recordcount == 0 {
-		c.Service.DiscoveryDefaults.Recordcount = -1
-	}
-	validateQuantileTargets(c.Service.DiscoveryDefaults.QuantileTargets)
-	validateQuantileTargets(c.Service.DiscoveryDefaults.TTLCountsQuantileTargets)
-	validateQuantileTargets(c.Service.DiscoveryDefaults.SizeQuantileTargets)
-	validateQuantileTargets(c.Service.DiscoveryDefaults.TTLBytesQuantileTargets)
-	c.Service.DiscoveryDefaults.TTLBuckets.validate("ttl")
-	c.Service.DiscoveryDefaults.SizeBuckets.validate("size")
-	c.Service.DiscoveryDefaults.validateSizeHistBuckets()
-	for i := range c.Monitor {
-		if c.Monitor[i].TTLBuckets != nil {
-			c.Monitor[i].TTLBuckets.validate("ttl")
-		}
-		if c.Monitor[i].SizeBuckets != nil {
-			c.Monitor[i].SizeBuckets.validate("size")
-		}
-		c.Monitor[i].validateSizeHistBuckets(base)
-		if c.Monitor[i].QuantileTargets != nil {
-			validateQuantileTargets(*c.Monitor[i].QuantileTargets)
-		}
-		if c.Monitor[i].TTLCountsQuantileTargets != nil {
-			validateQuantileTargets(*c.Monitor[i].TTLCountsQuantileTargets)
-		}
-		if c.Monitor[i].SizeQuantileTargets != nil {
-			validateQuantileTargets(*c.Monitor[i].SizeQuantileTargets)
-		}
-		if c.Monitor[i].TTLBytesQuantileTargets != nil {
-			validateQuantileTargets(*c.Monitor[i].TTLBytesQuantileTargets)
-		}
-	}
-	if !c.Service.AutoDiscover {
-		c.validateLegacyTTLModes()
-	}
+	return nil
 }
 
-// validateLegacyTTLModes fatals on monitor entries whose ttlBuckets mode is
-// unset or "auto" when autoDiscover is off. The legacy path has no live ttl
-// histogram to fit against, so those modes would silently fall through to
-// prometheus.DefBuckets — buckets that are meaningless for TTLs.
-func (c *conf) validateLegacyTTLModes() {
-	for i := range c.Monitor {
-		m := &c.Monitor[i]
-		if m.TTLBuckets == nil || m.TTLBuckets.Mode == "" || m.TTLBuckets.Mode == "auto" {
-			log.Fatalf("monitor entry %s:%s requires explicit ttlBuckets mode (static|linear|exponential) when autoDiscover is off",
-				m.Namespace, m.Set)
+func (m monconf) validate(auto bool) error {
+	if _, err := m.timeouts(); err != nil {
+		return err
+	}
+	if m.Recordcount < -1 {
+		return fmt.Errorf("recordCount must be -1 or nonnegative")
+	}
+	if m.RecordsPerSecond < 0 || m.RecordsPerSecond > math.MaxInt32 {
+		return fmt.Errorf("recordsPerSecond must fit a nonnegative int32")
+	}
+	if m.ScanPercent != -1 && !(m.ScanPercent >= 0 && m.ScanPercent <= 100) {
+		return fmt.Errorf("scanPercent must be -1 or in [0,100]")
+	}
+	for _, targets := range [][]float64{m.QuantileTargets, m.TTLCountsQuantileTargets, m.SizeQuantileTargets, m.TTLBytesQuantileTargets} {
+		for _, q := range targets {
+			if !(q > 0 && q < 1) {
+				return fmt.Errorf("quantile targets must be in (0,1), got %v", q)
+			}
 		}
 	}
-}
-
-// validate fatals if the bucketConfig is malformed for its kind ("ttl"/"size").
-// An empty Mode is allowed (means "not configured"): TTL falls back to auto-fit
-// and size histograms are gated by sizeHistogramEnabled instead.
-func (b bucketConfig) validate(kind string) {
-	b.validateScale(kind)
-	switch b.Mode {
-	case "":
-		return
-	case "auto":
-		if kind == "size" {
-			log.Fatal("sizeBuckets does not support mode: auto")
-		}
-	case "static":
-		if len(b.Static) == 0 {
-			log.Fatalf("%sBuckets mode=static requires a non-empty static list", kind)
-		}
-	case "linear":
-		if b.Start == "" || b.Width == "" || b.Count <= 0 {
-			log.Fatalf("%sBuckets mode=linear requires start, width, and count>0", kind)
-		}
-	case "exponential":
-		b.validateExponential(kind)
-	default:
-		log.Fatalf("%sBuckets unknown mode %q (want static|linear|exponential|auto)", kind, b.Mode)
+	if !auto && m.TTLBuckets.automatic() {
+		return fmt.Errorf("explicit ttlBuckets mode required when autoDiscover is off")
 	}
-}
-
-// validateScale rejects an unknown scale value and an exponential scale on
-// anything but mode=auto (only the auto-fit path consults scale; spelling it
-// out elsewhere would silently do nothing).
-func (b bucketConfig) validateScale(kind string) {
-	switch b.Scale {
-	case "", "linear", "exponential":
-	default:
-		log.Fatalf("%sBuckets unknown scale %q (want linear|exponential)", kind, b.Scale)
-	}
-	if b.Scale != "" && b.Mode != "" && b.Mode != "auto" {
-		log.Fatalf("%sBuckets scale=%q only applies to mode=auto, not mode=%q", kind, b.Scale, b.Mode)
-	}
-}
-
-// validateExponential enforces min>0, max>min, count>0 for exponential mode.
-func (b bucketConfig) validateExponential(kind string) {
-	if b.Min == "" || b.Max == "" || b.Count <= 0 {
-		log.Fatalf("%sBuckets mode=exponential requires min, max, and count>0", kind)
-	}
-	var mn, mx float64
-	if kind == "ttl" {
-		vals, _, _ := parseTimeValues([]string{b.Min, b.Max})
-		mn, mx = vals[0], vals[1]
-	} else {
-		mn, mx = parseFloat(b.Min), parseFloat(b.Max)
-	}
-	if mn <= 0 || mx <= mn {
-		log.Fatalf("%sBuckets mode=exponential requires min>0 and max>min", kind)
-	}
-}
-
-func (m monconf) validateSizeHistBuckets() {
 	if m.SizeHistogramEnabled && m.SizeBuckets.Mode == "" {
-		log.Fatal("sizeHistogramEnabled requires sizeBuckets with an explicit mode (static|linear|exponential)")
+		return fmt.Errorf("sizeHistogramEnabled requires sizeBuckets")
 	}
-}
-
-func (o monconfOverride) validateSizeHistBuckets(defaults monconf) {
-	resolved := o.resolve(defaults)
-	if resolved.SizeHistogramEnabled && resolved.SizeBuckets.Mode == "" {
-		log.Fatalf("monitor entry %s:%s enables sizeHistogramEnabled but has no sizeBuckets mode (need static|linear|exponential)",
-			o.Namespace, o.Set)
+	if _, _, _, err := m.TTLBuckets.resolve(true); err != nil {
+		return fmt.Errorf("ttlBuckets: %w", err)
 	}
+	if _, _, _, err := m.SizeBuckets.resolve(false); err != nil {
+		return fmt.Errorf("sizeBuckets: %w", err)
+	}
+	return nil
 }
 
 // ttlCountsHistEnabled resolves the tri-state *bool: nil (unset) → true (default on).
@@ -450,78 +363,6 @@ func ttlCountsHistEnabled(p *bool) bool {
 		return true
 	}
 	return *p
-}
-
-func validateQuantileTargets(targets []float64) {
-	for _, q := range targets {
-		if q <= 0 || q >= 1 {
-			log.Fatalf("quantileTargets values must be in (0, 1), got %f", q)
-		}
-	}
-}
-
-// parseFloat parses a raw numeric bucket boundary (bytes, for size buckets),
-// fataling on malformed input.
-func parseFloat(s string) float64 {
-	v, perr := strconv.ParseFloat(s, 64)
-	if perr != nil {
-		log.Fatalf("bad numeric bucket value %q: %v", s, perr)
-	}
-	return v
-}
-
-// parseFloats parses a list of raw numeric bucket boundaries.
-func parseFloats(arr []string) []float64 {
-	out := make([]float64, 0, len(arr))
-	for _, s := range arr {
-		out = append(out, parseFloat(s))
-	}
-	return out
-}
-
-func parseTimeValues(arr []string) ([]float64, string, int) {
-	if len(arr) == 0 {
-		log.Fatal("Empty static bucket list?")
-	}
-
-	// Extract the unit from the first string to ensure consistency
-	unit := arr[0][len(arr[0])-1:]
-
-	// Check all strings in the array to ensure they use the same unit
-	for _, s := range arr {
-		if !strings.HasSuffix(s, string(unit)) {
-			log.Fatal("Only 1 time suffix supported at a time, cannot be mixed.")
-		}
-	}
-
-	// Parse the numerical parts
-	var values []float64
-	for _, s := range arr {
-		val, err := strconv.ParseFloat(s[:len(s)-1], 64)
-		if err != nil {
-			log.Fatal("String conversion to float failure")
-		}
-		values = append(values, val)
-	}
-
-	// Convert the unit to its descriptive form
-	var unitDesc string
-	var secondsPerUnit int
-	switch unit {
-	case "d":
-		unitDesc = "days"
-		secondsPerUnit = 86400
-	case "h":
-		unitDesc = "hours"
-		secondsPerUnit = 3600
-	case "s":
-		unitDesc = "seconds"
-		secondsPerUnit = 1
-	default:
-		log.Fatal("Unknown unit used")
-	}
-
-	return values, unitDesc, secondsPerUnit
 }
 
 // registerCoreMetrics registers the process-wide collectors present in both

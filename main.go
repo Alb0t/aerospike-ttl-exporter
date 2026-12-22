@@ -26,7 +26,9 @@ func main() {
 		return
 	}
 	var cfg conf
-	cfg.setConf()
+	if err := cfg.setConf(); err != nil {
+		log.Fatal(err)
+	}
 	log.SetFormatter(&log.TextFormatter{FullTimestamp: true})
 	log.SetOutput(os.Stdout)
 	if cfg.Service.Verbose {

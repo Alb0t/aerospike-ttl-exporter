@@ -60,7 +60,7 @@ func estimateSetCount(ctx context.Context, n *as.Node, ns, set string) (int64, e
 			return 0, err
 		}
 	} else {
-		count, err = getCount(n, "objects", "sets/"+ns+"/"+set)
+		count, err = getCount(n, "objects", "sets/"+ns+"/"+scanSet(set))
 		if err != nil {
 			return 0, err
 		}
