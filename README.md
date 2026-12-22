@@ -422,6 +422,14 @@ drops vanished sets and scans new records after recovery. It also checks clean
 shutdown on SIGINT and SIGTERM. `just gen-check` independently runs the
 read-only safety test described above.
 
+The second part of `just e2e` runs `bash scripts/e2e/parity.sh`. It generates
+short-lived certificates inside Docker, scans an Enterprise server as a read-only
+PKI user and verifies rejection of a CA-signed identity with no database account.
+A two-node Community Edition cluster checks local-node selection from a remote
+seed, 25% sampling, record caps, throttling and scan timeout behavior. Replication
+factor one makes each node's records distinct. The script removes its temporary
+network, certificates and containers on exit.
+
 ### Other `just` recipes
 
 ```bash

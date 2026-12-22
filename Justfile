@@ -67,6 +67,7 @@ build:
 gen-check:
     ./scripts/gen-stability-test.sh
 
-# Functional tests against a disposable two-namespace Aerospike server
+# Functional, recovery, PKI and multi-node tests against disposable servers
 e2e:
     bash scripts/e2e/run.sh
+    bash scripts/e2e/parity.sh
