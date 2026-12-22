@@ -1,9 +1,13 @@
 service:
+  verbose: true
   skipNodeCheck: true
   frequencySecs: 1
   autoDiscover: true
   discoveryIntervalSecs: 2
   discoveryDefaults:
+    reportCount: 10
+    policyTotalTimeout: 1s
+    policySocketTimeout: 500ms
     scanPercent: 100
     ttlBuckets: {mode: static, static: [600s, 1800s, 5400s]}
     sizeBuckets: {mode: static, static: [256, 1024]}

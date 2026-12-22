@@ -61,3 +61,14 @@ func TestInvalidTimeouts(t *testing.T) {
 		}
 	}
 }
+
+func TestCountField(t *testing.T) {
+	for raw, want := range map[string]int64{
+		"objects=0;foo=1": 0, "other_objects=12:objects=23;": 23, "objects=-1": -1,
+		"objects=bad": -1, "ERROR:namespace unavailable": -1, "objects": -1,
+	} {
+		if got := countField(raw, "objects"); got != want {
+			t.Errorf("countField(%q) = %d, want %d", raw, got, want)
+		}
+	}
+}

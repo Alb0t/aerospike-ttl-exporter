@@ -86,7 +86,7 @@ func aeroInit() {
 
 func getReplicationFactor(n *as.Node, ns string) int64 {
 	cmd := fmt.Sprintf("namespace/%s", ns)
-	repl := getCount(n, "replication-factor", cmd, true)
+	repl := getCount(n, "replication-factor", cmd)
 	return repl
 }
 
@@ -99,47 +99,38 @@ func countSet(n *as.Node, ns string, set string) int64 {
 	}
 	if set != NullSet {
 		cmd := fmt.Sprintf("sets/%s/%s", ns, set)
-		objCount := getCount(n, "objects", cmd, true)
+		objCount := getCount(n, "objects", cmd)
 		return (objCount / repl)
 	} else {
 		// no set specified — scan covers the entire namespace (all sets + null set),
 		// so use total namespace object count for percentage calculations.
 		cmd := fmt.Sprintf("namespace/%s", ns)
-		totalNsObjects := getCount(n, "objects", cmd, true)
+		totalNsObjects := getCount(n, "objects", cmd)
 		logrus.Debug("Found total objects=", totalNsObjects, " for namespace ", ns)
 		return (totalNsObjects / repl)
 	}
 }
 
-func getCount(n *as.Node, statKey string, cmd string, single bool) int64 {
-	// get count of some asinfo command
-	// use single=true to break on the first match found, or single=false to get sum of all matches
-	// infop := as.NewInfoPolicy()
-	var count int64
+func getCount(n *as.Node, statKey, cmd string) int64 {
 	info, err := n.RequestInfo(infoPolicy, cmd)
 	if err != nil {
 		logrus.Error("Info request error for getCount:", err)
 		return -1
 	}
-	vals := strings.Split(info[cmd], ";")
-	for _, v := range vals {
-		innerVals := strings.Split(v, ":")
-		for _, val := range innerVals {
-			if i := strings.Index(val, statKey); i > -1 {
-				if strings.Split(val, "=")[0] == statKey {
-					cnt, err := strconv.Atoi(val[i+len(statKey)+1:])
-					if err != nil {
-						return -1
-					}
-					count += int64(cnt)
-					if single {
-						break // early-exit if we only wanted 1 count from this
-					}
-				}
+	return countField(info[cmd], statKey)
+}
+
+// Missing or malformed counters must not be interpreted as an empty set.
+func countField(raw, key string) int64 {
+	for _, field := range strings.FieldsFunc(raw, func(r rune) bool { return r == ':' || r == ';' }) {
+		if k, v, ok := strings.Cut(field, "="); ok && k == key {
+			if count, err := strconv.ParseInt(v, 10, 64); err == nil && count >= 0 {
+				return count
 			}
+			break
 		}
 	}
-	return count
+	return -1
 }
 
 func getLocalNode() *as.Node {
@@ -235,7 +226,17 @@ func scanOne(element monconf, hs *histSet) {
 	if hs.quantiles != nil {
 		hs.quantiles.reset()
 	}
-	err := updateStats(element.Namespace, element.Set, element, hs)
+	var ttls ttlRange
+	err := updateStats(element.Namespace, element.Set, element, hs, &ttls)
+	// Scan work must not block discovery. Serialize only the final publication
+	// with pruning, and discard results for a removed or replaced collector.
+	if config.Service.AutoDiscover {
+		discoveryRegistry.mu.RLock()
+		defer discoveryRegistry.mu.RUnlock()
+		if discoveryRegistry.m[nsSetKey(element.Namespace, element.Set)] != hs {
+			return
+		}
+	}
 	finishTime := float64(time.Now().Unix())
 	timeToUpdate := float64((finishTime - startTime))
 	timeToUpdateMinutes := float64(timeToUpdate / 60)
@@ -245,6 +246,7 @@ func scanOne(element monconf, hs *histSet) {
 	if err != "" {
 		logrus.Error("There was a problem updating the stats.", err)
 	} else {
+		ttls.publish(element.Namespace, element.Set)
 		if hs.quantiles != nil {
 			hs.quantiles.finalize()
 		}
@@ -415,7 +417,7 @@ func sampledMaxRecords(element monconf, localNode *as.Node, namespace, set strin
 	return sampleRecCount
 }
 
-func updateStats(namespace string, set string, element monconf, hs *histSet) string {
+func updateStats(namespace string, set string, element monconf, hs *histSet, ttls *ttlRange) string {
 	logrus.Debug("Running:", running.Load())
 	localNode := getLocalNode()
 	if localNode == nil {
@@ -436,8 +438,6 @@ func updateStats(namespace string, set string, element monconf, hs *histSet) str
 	applyScanPolicy(element, limits, localNode, namespace, set)
 
 	recs, err := client.ScanNode(scanpol, localNode, namespace, scanSet(set))
-	var ttls ttlRange
-
 	if msg := scanErrMsg(namespace, set, err); msg != "" {
 		logrus.Error(msg)
 		return msg
@@ -450,11 +450,10 @@ func updateStats(namespace string, set string, element monconf, hs *histSet) str
 	if element.TTLBytesHistogramEnabled || element.SizeHistogramEnabled || quantilesNeedSize {
 		measureOps, opPolicy = initRecSizeVars(limits)
 	}
-	counts, scanErr := drainScan(recs, element, hs, &ttls)
+	counts, scanErr := drainScan(recs, element, hs, ttls)
 	if scanErr != nil {
 		return scanErrMsg(namespace, set, scanErr)
 	}
-	ttls.publish(namespace, set)
 	logrus.WithFields(logrus.Fields{
 		"total(records exported)": counts.exported,
 		"totalInspected":          counts.inspected,
@@ -476,16 +475,16 @@ func drainScan(recs *as.Recordset, element monconf, hs *histSet, ttls *ttlRange)
 	var c scanCounts
 	for rec := range recs.Results() {
 		if config.Service.Verbose && element.ReportCount > 0 && c.exported%element.ReportCount == 0 {
-			logrus.Info("Processed ", c.exported, " records...")
+			logrus.WithFields(logrus.Fields{"namespace": element.Namespace, "set": element.Set, "exported": c.exported}).Info("Scan progress")
 		}
 		if rec.Err != nil {
-			recs.Close()
+			cancelScan(recs)
 			return c, rec.Err
 		}
 		c.inspected++
 		expirable, err := processRecord(rec, element, hs, ttls)
 		if err != nil {
-			recs.Close()
+			cancelScan(recs)
 			return c, err
 		}
 		if expirable {
@@ -493,9 +492,20 @@ func drainScan(recs *as.Recordset, element monconf, hs *histSet, ttls *ttlRange)
 		}
 		if element.Recordcount > 0 && c.exported >= element.Recordcount {
 			logrus.Debug("Retrieved ", c.exported, " records. Which is >= the limit specified of ", element.Recordcount, ". Will terminate query now.")
-			recs.Close() // close the record set to stop the query
+			cancelScan(recs)
 			break
 		}
 	}
 	return c, nil
+}
+
+// Close waits for the SDK's producers. A producer may already be blocked
+// enqueueing an error on the full results channel, so keep draining until
+// the producer closes it, then join the cancellation goroutine.
+func cancelScan(recs *as.Recordset) {
+	done := make(chan struct{})
+	go func() { defer close(done); recs.Close() }()
+	for range recs.Results() {
+	}
+	<-done
 }

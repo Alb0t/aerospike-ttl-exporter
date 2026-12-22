@@ -413,7 +413,10 @@ disposable Aerospike instances and remove them on exit.
 `just e2e` checks histogram buckets, byte weighting, medians, TTL gauges and
 non-expiring records against the first complete static scan. Discovery tests
 cover two namespaces, per-set overrides, disabled metrics, live set creation and removal of the last setless record.
-A cold database restart clears the old set metadata. The test checks that the
+The Docker harness builds the exporter with the Go race detector and an
+E2E-only logging hook. It pauses a scan after ten records to remove the last
+setless records during discovery, then interrupts another active scan with
+a cold database restart that clears the old set metadata. The test checks that the
 same exporter keeps serving the last successful results during the outage,
 drops vanished sets and scans new records after recovery. It also checks clean
 shutdown on SIGINT and SIGTERM. `just gen-check` independently runs the

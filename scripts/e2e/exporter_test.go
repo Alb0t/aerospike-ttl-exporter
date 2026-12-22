@@ -167,6 +167,27 @@ func (m snapshot) absent(t *testing.T, s series, prefixes ...string) {
 	}
 }
 
+// Add more than the SDK's 50-record queue can buffer. Block the consumer
+// after ten records so discovery or an outage overlaps a real partial scan.
+func pauseScan(t *testing.T, c *as.Client, s series) ([]*as.Key, snapshot, func()) {
+	t.Helper()
+	set := s.set
+	if set == "NULLSET" {
+		set = ""
+	}
+	var keys []*as.Key
+	for i := 0; i < 150; i++ {
+		key, err := as.NewKey(s.ns, set, i)
+		check(t, err)
+		check(t, c.Put(as.NewWritePolicy(0, 3600), key, as.BinMap{"v": strings.Repeat("w", 512)}))
+		keys = append(keys, key)
+	}
+	path := "/tmp/pause-" + s.set
+	check(t, os.WriteFile(path, nil, 0600))
+	m := await(t, "partial scan of "+s.set, func(m snapshot) bool { _, err := os.Stat(path + ".paused"); return err == nil })
+	return keys, m, func() { check(t, os.Remove(path+".paused")) }
+}
+
 func TestExporter(t *testing.T) {
 	if os.Getenv("TTL_E2E_DISPOSABLE") != "1" {
 		t.Skip("run just e2e to create a disposable database")
@@ -273,6 +294,11 @@ func TestExporter(t *testing.T) {
 	m.absent(t, late, "expiry_count_hist")
 	m.expect(t, null.key("size_bytes_quantiles_count"), 1)
 	m.expect(t, mixed.key("size_bytes_quantiles_count"), 3)
+	keys, partial, resume := pauseScan(t, c, null)
+	for _, k := range keys {
+		_, err := c.Delete(nil, k)
+		check(t, err)
+	}
 	key, keyErr := as.NewKey("test", "", "setless")
 	check(t, keyErr)
 	deleted, deleteErr := c.Delete(nil, key)
@@ -284,14 +310,31 @@ func TestExporter(t *testing.T) {
 	m.absent(t, null, "")
 	m.expect(t, late.key("size_bytes_quantiles_count"), 1)
 
+	resume()
+	m = await(t, "next scan after concurrent removal", func(m snapshot) bool {
+		return m[mixed.key("scan_last_updated")] > partial[mixed.key("scan_last_updated")]
+	})
+	m.absent(t, null, "")
+
+	_, partial, resume = pauseScan(t, c, late)
 	check(t, os.WriteFile("/tmp/restart", nil, 0600))
-	offline := await(t, "server outage", func(m snapshot) bool { _, err := os.Stat("/tmp/offline"); return err == nil })
+	await(t, "server outage", func(m snapshot) bool { _, err := os.Stat("/tmp/offline"); return err == nil })
+	resume()
 	// Keep the database offline across at least two scheduled scans.
 	time.Sleep(2500 * time.Millisecond)
 	m, err := scrape()
 	check(t, err)
-	m.expect(t, late.key("scan_last_updated"), offline[late.key("scan_last_updated")])
-	m.expect(t, late.key("size_bytes_quantiles_count"), 1)
+	for _, key := range []string{
+		late.key("scan_last_updated"), late.key("quantile_last_refresh_success_ts"),
+		late.key("size_bytes_quantiles_count"), late.key("size_bytes_quantiles", "quantile", "0.5"),
+		late.key("expiry_count_quantiles", "ttlUnit", "seconds", "quantile", "0.5"),
+		late.key("min_ttl_seconds"), late.key("max_ttl_seconds"),
+	} {
+		if _, ok := partial[key]; !ok {
+			t.Fatalf("missing pre-outage sample %s", key)
+		}
+		m.expect(t, key, partial[key])
+	}
 	check(t, os.WriteFile("/tmp/reconnect", nil, 0600))
 	fresh := connect(t)
 	put(t, fresh, "test", "recovered", "after", 900, 8)

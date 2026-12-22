@@ -137,7 +137,11 @@ func discoverNamespaces(n *as.Node) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	return parseNamespaces(raw), nil
+	names := parseNamespaces(raw)
+	if len(names) == 0 {
+		return nil, fmt.Errorf("empty namespace list")
+	}
+	return names, nil
 }
 
 // discoverSets lists the named sets in a namespace (excludes the null set).
@@ -146,28 +150,33 @@ func discoverSets(n *as.Node, ns string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	for _, record := range strings.Split(raw, ";") {
+		if record != "" {
+			if name, ok := setNameFromRecord(record); !ok || name == "" {
+				return nil, fmt.Errorf("invalid set listing for %s: %q", ns, record)
+			}
+		}
+	}
 	return parseSetNames(raw), nil
 }
 
 // hasSetlessRecords reports whether the namespace holds records that belong to
 // no set (the null set), computed as namespace total objects minus the sum of
-// per-set objects. Returns false if any count is unavailable (info error) so we
-// never publish a null-set series we can't substantiate; it re-evaluates on the
-// next discovery pass.
-func hasSetlessRecords(n *as.Node, ns string, namedSets []string) bool {
-	nsObj := getCount(n, "objects", "namespace/"+ns, true)
+// per-set objects. Abort discovery on missing counts to preserve the registry.
+func hasSetlessRecords(n *as.Node, ns string, namedSets []string) (bool, error) {
+	nsObj := getCount(n, "objects", "namespace/"+ns)
 	if nsObj < 0 {
-		return false
+		return false, fmt.Errorf("missing object count for namespace %s", ns)
 	}
 	var setObj int64
 	for _, s := range namedSets {
-		c := getCount(n, "objects", "sets/"+ns+"/"+s, true)
+		c := getCount(n, "objects", "sets/"+ns+"/"+s)
 		if c < 0 {
-			return false
+			return false, fmt.Errorf("missing object count for %s:%s", ns, s)
 		}
 		setObj += c
 	}
-	return nsObj-setObj > 0
+	return nsObj-setObj > 0, nil
 }
 
 // discoverDefaultTTL reads the namespace default-ttl in seconds (0 = never).
@@ -176,7 +185,10 @@ func discoverDefaultTTL(n *as.Node, ns string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	ttl, _ := parseNamespaceField(raw, "default-ttl")
+	ttl, ok := parseNamespaceField(raw, "default-ttl")
+	if !ok {
+		return 0, fmt.Errorf("missing default-ttl for %s", ns)
+	}
 	return ttl, nil
 }
 
@@ -213,8 +225,15 @@ func runDiscovery() {
 	}
 
 	var sets []effectiveSet
+	defaults := make(map[string]int, len(namespaces))
 	for _, ns := range namespaces {
-		nsSets, err := discoverNamespaceSets(n, ns)
+		ttl, err := discoverDefaultTTL(n, ns)
+		if err != nil {
+			logrus.Errorf("Discovery: default-ttl lookup failed for %s: %v", ns, err)
+			return
+		}
+		defaults[ns] = ttl
+		nsSets, err := discoverNamespaceSets(n, ns, ttl)
 		if err != nil {
 			logrus.Errorf("Discovery: pass aborted (keeping previous registry): %v", err)
 			return
@@ -222,6 +241,10 @@ func runDiscovery() {
 		sets = append(sets, nsSets...)
 	}
 
+	// Publish only after the entire discovery pass succeeds.
+	for ns, ttl := range defaults {
+		defaultTTLGauge.WithLabelValues(ns).Set(float64(ttl))
+	}
 	discoveryRegistry.reconcile(sets)
 	effectiveSets.Store(sets)
 	logrus.Infof("Discovery: reconciled %d set(s) across %d namespace(s)", len(sets), len(namespaces))
@@ -232,12 +255,7 @@ func runDiscovery() {
 // Any info failure (reqInfo already retried for the full window) returns an
 // error so the caller skips the whole pass and keeps the previous registry,
 // rather than reconciling against a partial set list and pruning healthy sets.
-func discoverNamespaceSets(n *as.Node, ns string) ([]effectiveSet, error) {
-	defaultTTL, err := discoverDefaultTTL(n, ns)
-	if err != nil {
-		return nil, fmt.Errorf("default-ttl lookup failed for %s: %w", ns, err)
-	}
-	defaultTTLGauge.WithLabelValues(ns).Set(float64(defaultTTL))
+func discoverNamespaceSets(n *as.Node, ns string, defaultTTL int) ([]effectiveSet, error) {
 	setNames, err := discoverSets(n, ns)
 	if err != nil {
 		return nil, fmt.Errorf("set listing failed for %s: %w", ns, err)
@@ -246,7 +264,11 @@ func discoverNamespaceSets(n *as.Node, ns string) ([]effectiveSet, error) {
 	// records; otherwise a set="" scan would just re-cover the named sets (it is
 	// namespace-wide) and double-count. The scan itself is filtered to set-less
 	// records server-side (see applyScanPolicy).
-	if hasSetlessRecords(n, ns, setNames) {
+	setless, err := hasSetlessRecords(n, ns, setNames)
+	if err != nil {
+		return nil, err
+	}
+	if setless {
 		setNames = append(setNames, NullSet)
 	} else {
 		logrus.Debugf("Discovery: %s — no set-less records, skipping null set", ns)

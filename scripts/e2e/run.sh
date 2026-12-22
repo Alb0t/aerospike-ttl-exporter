@@ -21,7 +21,7 @@ start_db() {
     aerospike/aerospike-server-enterprise:latest >/dev/null
 }
 start_db
-docker exec "$runner" go build -o /tmp/exporter .
+docker exec "$runner" go build -race -tags=e2e -o /tmp/exporter .
 # A cold restart discards in-memory set metadata, unlike deleting the last key.
 (
   docker exec "$runner" sh -c 'until test -e /tmp/restart; do sleep 0.2; done'
