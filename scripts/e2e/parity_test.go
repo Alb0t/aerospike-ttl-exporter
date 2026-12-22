@@ -168,4 +168,51 @@ func TestCluster(t *testing.T) {
 		}
 		m.absent(t, s, "scan_last_updated", "quantile_last_refresh", "expiry_count_quantiles")
 	})
+
+	t.Run("replicated-limits", func(t *testing.T) {
+		for set, n := range map[string]int{"permanent": 200, "mixed": 200, "tiny": 20, "": 40} {
+			for i := 0; i < n; i++ {
+				ttl := uint32(900)
+				if set == "permanent" || (set == "mixed" && i%2 == 0) {
+					ttl = as.TTLDontExpire
+				}
+				key, e := as.NewKey("replicated", set, i)
+				check(t, e)
+				check(t, c.Put(as.NewWritePolicy(0, ttl), key, as.BinMap{"v": i}))
+			}
+		}
+		// Both nodes have all 460 records with RF=2. A 25% sample of
+		// the estimated local 100 mixed masters must return 25, not 50.
+		for _, node := range c.GetNodes() {
+			info, e := node.RequestInfo(as.NewInfoPolicy(), "namespace/replicated")
+			check(t, e)
+			if !strings.Contains(info["namespace/replicated"], "effective_replication_factor=2;") {
+				t.Fatal("expected RF=2")
+			}
+		}
+		cfg := "service:\n  aerospikeAddr: peer\n  frequencySecs: 120\nmonitor:\n"
+		cases := []struct {
+			set            string
+			pct, cap, want int
+		}{
+			{"permanent", 100, 30, 30}, {"mixed", 25, 30, 25}, {"tiny", 1, -1, 1}, {"NULLSET", 25, -1, 5},
+		}
+		for _, tc := range cases {
+			cfg += fmt.Sprintf(`  - namespace: replicated
+    set: %s
+    ttlBuckets: {mode: static, static: [600s, 1800s]}
+    scanPercent: %d
+    recordCount: %d
+    quantileTargets: [0.5]
+`, tc.set, tc.pct, tc.cap)
+		}
+		path := t.TempDir() + "/replicated.yaml"
+		check(t, os.WriteFile(path, []byte(cfg), 0600))
+		stop := start(t, path)
+		m := await(t, "replicated limits", func(m snapshot) bool { return m[series{"replicated", "NULLSET"}.key("scan_last_updated")] > 0 })
+		stop(syscall.SIGTERM)
+		for _, tc := range cases {
+			m.expect(t, series{"replicated", tc.set}.key("size_bytes_quantiles_count"), float64(tc.want))
+		}
+	})
 }

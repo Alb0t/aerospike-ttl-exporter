@@ -178,8 +178,7 @@ monitor:
 }
 
 // An unset discoveryDefaults.recordCount (zero value) must normalize to the -1
-// "no cap" sentinel, else drainScan's `exported >= Recordcount` cap fires after
-// a single record and every discovered set scans exactly one record.
+// documented unlimited sentinel.
 func TestValidateNormalizesUnsetDiscoveryRecordcount(t *testing.T) {
 	var c conf
 	c.Service.AutoDiscover = true

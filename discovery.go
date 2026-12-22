@@ -152,26 +152,27 @@ func discoverSets(ctx context.Context, n *as.Node, ns string) ([]string, error) 
 	return parseSetNames(raw), nil
 }
 
-// hasSetlessRecords reports whether the namespace holds records that belong to
-// no set (the null set), computed as namespace total objects minus the sum of
-// per-set objects. Abort discovery on missing counts to preserve the registry.
-func hasSetlessRecords(ctx context.Context, n *as.Node, ns string, namedSets []string) (bool, error) {
-	nsObj := getCount(n, "objects", "namespace/"+ns)
-	if nsObj < 0 {
-		return false, fmt.Errorf("missing object count for namespace %s", ns)
+// setlessCount subtracts named sets from the namespace inventory. The
+// observations are not atomic, so discard inconsistent or incomplete passes.
+func setlessCount(ctx context.Context, n *as.Node, ns string, namedSets []string) (int64, error) {
+	remaining, err := getCount(n, "objects", "namespace/"+ns)
+	if err != nil {
+		return 0, err
 	}
-	var setObj int64
 	for _, s := range namedSets {
 		if ctx.Err() != nil {
-			return false, ctx.Err()
+			return 0, ctx.Err()
 		}
-		c := getCount(n, "objects", "sets/"+ns+"/"+s)
-		if c < 0 {
-			return false, fmt.Errorf("missing object count for %s:%s", ns, s)
+		c, err := getCount(n, "objects", "sets/"+ns+"/"+s)
+		if err != nil {
+			return 0, err
 		}
-		setObj += c
+		remaining -= c
+		if remaining < 0 {
+			return 0, fmt.Errorf("inconsistent namespace and set counts for %s", ns)
+		}
 	}
-	return nsObj-setObj > 0, nil
+	return remaining, nil
 }
 
 // discoverDefaultTTL reads the namespace default-ttl in seconds (0 = never).
@@ -258,11 +259,11 @@ func (e *exporter) discoverNamespaceSets(ctx context.Context, n *as.Node, ns str
 	// records; otherwise a set="" scan would just re-cover the named sets (it is
 	// namespace-wide) and double-count. The scan itself is filtered to set-less
 	// records server-side (see scanPolicy).
-	setless, err := hasSetlessRecords(ctx, n, ns, setNames)
+	setless, err := setlessCount(ctx, n, ns, setNames)
 	if err != nil {
 		return nil, err
 	}
-	if setless {
+	if setless > 0 {
 		setNames = append(setNames, NullSet)
 	} else {
 		logrus.Debugf("Discovery: %s — no set-less records, skipping null set", ns)

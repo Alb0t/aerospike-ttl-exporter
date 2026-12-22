@@ -35,53 +35,62 @@ func localAddresses() (map[string]bool, error) {
 	return ips, nil
 }
 
-func getReplicationFactor(n *as.Node, ns string) int64 {
-	cmd := fmt.Sprintf("namespace/%s", ns)
-	repl := getCount(n, "replication-factor", cmd)
-	return repl
-}
-
-func countSet(n *as.Node, ns string, set string) int64 {
-	repl := getReplicationFactor(n, ns)
-	logrus.Debug("Found replication factor=", repl, " for ns ", ns)
-	if repl <= 0 {
-		logrus.Warn("RF=0? Maybe namespace is typed wrong.")
-		return 0
+// Set counters include replicas. Use the current replication factor rather
+// than the configured target when estimating the local primary population.
+func estimateSetCount(ctx context.Context, n *as.Node, ns, set string) (int64, error) {
+	if set == "" {
+		// A static monitor with set: null scans the whole namespace.
+		return getCount(n, "master_objects", "namespace/"+ns)
 	}
-	if set != NullSet {
-		cmd := fmt.Sprintf("sets/%s/%s", ns, set)
-		objCount := getCount(n, "objects", cmd)
-		return (objCount / repl)
+	rf, err := getCount(n, "effective_replication_factor", "namespace/"+ns)
+	if err != nil {
+		return 0, err
+	}
+	if rf == 0 {
+		return 0, fmt.Errorf("zero effective replication factor for %s", ns)
+	}
+	var count int64
+	if set == NullSet {
+		names, err := discoverSets(ctx, n, ns)
+		if err != nil {
+			return 0, err
+		}
+		count, err = setlessCount(ctx, n, ns, names)
+		if err != nil {
+			return 0, err
+		}
 	} else {
-		// no set specified — scan covers the entire namespace (all sets + null set),
-		// so use total namespace object count for percentage calculations.
-		cmd := fmt.Sprintf("namespace/%s", ns)
-		totalNsObjects := getCount(n, "objects", cmd)
-		logrus.Debug("Found total objects=", totalNsObjects, " for namespace ", ns)
-		return (totalNsObjects / repl)
+		count, err = getCount(n, "objects", "sets/"+ns+"/"+set)
+		if err != nil {
+			return 0, err
+		}
 	}
+	return count / rf, nil
 }
 
-func getCount(n *as.Node, statKey, cmd string) int64 {
+func getCount(n *as.Node, statKey, cmd string) (int64, error) {
 	info, err := n.RequestInfo(as.NewInfoPolicy(), cmd)
 	if err != nil {
-		logrus.Error("Info request error for getCount:", err)
-		return -1
+		return 0, fmt.Errorf("request %s: %w", cmd, err)
 	}
-	return countField(info[cmd], statKey)
+	count, parseErr := countField(info[cmd], statKey)
+	if parseErr != nil {
+		return 0, fmt.Errorf("%s: %w", cmd, parseErr)
+	}
+	return count, nil
 }
 
 // Missing or malformed counters must not be interpreted as an empty set.
-func countField(raw, key string) int64 {
+func countField(raw, key string) (int64, error) {
 	for _, field := range strings.FieldsFunc(raw, func(r rune) bool { return r == ':' || r == ';' }) {
 		if k, v, ok := strings.Cut(field, "="); ok && k == key {
 			if count, err := strconv.ParseInt(v, 10, 64); err == nil && count >= 0 {
-				return count
+				return count, nil
 			}
 			break
 		}
 	}
-	return -1
+	return 0, fmt.Errorf("invalid or missing counter %s", key)
 }
 
 func (e *exporter) localNode() *as.Node {
@@ -254,20 +263,26 @@ func (r recordReader) processRecord(rec *as.Result, element monconf, hs *histSet
 	return true, nil
 }
 
-func scanPolicy(element monconf, limits timeouts, localNode *as.Node) *as.ScanPolicy {
+// Zero means unlimited to the SDK. A fractional sample must never
+// accidentally expand into an unrestricted scan.
+func recordLimit(m monconf, population int64) int64 {
+	limit := int64(max(0, m.Recordcount))
+	if m.ScanPercent > 0 && m.ScanPercent < 100 {
+		sample := max(int64(1), int64(float64(population)*m.ScanPercent/100))
+		if limit == 0 || sample < limit {
+			return sample
+		}
+	}
+	return limit
+}
+
+func scanPolicy(element monconf, limits timeouts, population int64) *as.ScanPolicy {
 	scanpol := as.NewScanPolicy()
 	scanpol.IncludeBinData = false
 	scanpol.TotalTimeout = limits.scanTotal
 	scanpol.SocketTimeout = limits.scanSocket
 	scanpol.RecordsPerSecond = element.RecordsPerSecond
-	switch {
-	case element.ScanPercent > 0 && element.ScanPercent < 100:
-		scanpol.MaxRecords = sampledMaxRecords(element, localNode, element.Namespace, element.Set)
-	case element.ScanPercent >= 100:
-		scanpol.MaxRecords = 0
-	default:
-		scanpol.MaxRecords = int64(max(0, element.Recordcount))
-	}
+	scanpol.MaxRecords = recordLimit(element, population)
 	// The synthetic null set must count ONLY set-less records. A bare set=""
 	// scan is namespace-wide, so filter server-side to records whose set name
 	// is empty.
@@ -275,20 +290,6 @@ func scanPolicy(element monconf, limits timeouts, localNode *as.Node) *as.ScanPo
 		scanpol.FilterExpression = as.ExpEq(as.ExpSetName(), as.ExpStringVal(""))
 	}
 	return scanpol
-}
-
-// sampledMaxRecords computes the MaxRecords cap approximating ScanPercent
-// sampling for a set, falling back to 100 when the computed sample is < 1.
-func sampledMaxRecords(element monconf, localNode *as.Node, namespace, set string) int64 {
-	setCount := countSet(localNode, namespace, set)
-	logrus.Debug("Got setCount of:", setCount, " for localNode=", localNode, ", namespace=", namespace, ", set=", set, ".")
-	sampleRecCount := int64(float64(setCount) * element.ScanPercent / 100)
-	if sampleRecCount < 1 {
-		logrus.Warn("Nonsensical record count calculated:", sampleRecCount, ". Defaulting to 100 records.")
-		sampleRecCount = 100
-	}
-	logrus.Debug("Setting max records to ", sampleRecCount, " based off sample percent ", element.ScanPercent)
-	return sampleRecCount
 }
 
 func (e *exporter) updateStats(ctx context.Context, element monconf, hs *histSet, ttls *ttlRange) error {
@@ -309,7 +310,14 @@ func (e *exporter) updateStats(ctx context.Context, element monconf, hs *histSet
 	if err != nil {
 		return err
 	}
-	policy := scanPolicy(element, limits, localNode)
+	var population int64
+	if element.ScanPercent > 0 && element.ScanPercent < 100 {
+		population, err = estimateSetCount(ctx, localNode, namespace, set)
+		if err != nil {
+			return fmt.Errorf("estimate sample size: %w", err)
+		}
+	}
+	policy := scanPolicy(element, limits, population)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -319,7 +327,7 @@ func (e *exporter) updateStats(ctx context.Context, element monconf, hs *histSet
 	}
 	ops, readPolicy := initRecSizeVars(limits)
 	reader := recordReader{client: e.client, operations: ops, policy: readPolicy}
-	counts, err := reader.drainScan(ctx, recs, element, hs, ttls, e.config.Service.Verbose)
+	counts, err := reader.drainScan(ctx, recs, policy.MaxRecords, element, hs, ttls, e.config.Service.Verbose)
 	if err != nil {
 		return fmt.Errorf("read scan: %w", err)
 	}
@@ -339,8 +347,8 @@ type scanCounts struct {
 }
 
 // drainScan iterates one node's scan result set, feeding each record through
-// processRecord, and stops early once the configured Recordcount cap is hit.
-func (r recordReader) drainScan(ctx context.Context, recs *as.Recordset, element monconf, hs *histSet, ttls *ttlRange, verbose bool) (scanCounts, error) {
+// processRecord, and stops early once the effective sample or record limit is hit.
+func (r recordReader) drainScan(ctx context.Context, recs *as.Recordset, limit int64, element monconf, hs *histSet, ttls *ttlRange, verbose bool) (scanCounts, error) {
 	var c scanCounts
 	results := recs.Results()
 	for {
@@ -375,8 +383,8 @@ func (r recordReader) drainScan(ctx context.Context, recs *as.Recordset, element
 		if expirable {
 			c.exported++
 		}
-		if element.Recordcount > 0 && c.exported >= element.Recordcount {
-			logrus.Debug("Retrieved ", c.exported, " records. Which is >= the limit specified of ", element.Recordcount, ". Will terminate query now.")
+		if limit > 0 && int64(c.inspected) >= limit {
+			logrus.Debug("Reached inspected record limit: ", limit)
 			cancelScan(recs)
 			break
 		}

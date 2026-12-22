@@ -255,7 +255,7 @@ The exporter asks Aerospike which namespaces and sets exist, reads each set's TT
 
 **Scheduling:** Discovery runs on its own interval (`discoveryIntervalSecs`, defaults to `frequencySecs`) independent of the scan cadence. It runs once synchronously at startup so metrics are populated before the first scan, then periodically. Only unregisters/re-registers collectors when the computed bucket signature actually changes — no churn when the distribution is stable.
 
-**Resilience:** Each info command retries with exponential backoff (500ms → 4s) for up to 30 seconds. If any call fails after the retry window, the entire discovery pass is skipped and the previous registry is kept — a transient blip won't prune healthy sets. Exception: the object-count reads behind the null-set check don't retry; if one fails, only the null set is skipped for that pass (re-evaluated next pass).
+**Resilience:** Each info command retries with exponential backoff (500ms → 4s) for up to 30 seconds. If any call fails after the retry window, the entire discovery pass is skipped and the previous registry is kept — a transient blip won't prune healthy sets. Object-count reads for the null-set check skip retries and abort the pass immediately on failure.
 
 **Pruning:** Sets that no longer exist on the Aerospike node are dropped from the registry, and their gauge series (`min_ttl_seconds`, `max_ttl_seconds`, `scan_time_seconds`, `scan_last_updated`) are deleted. The per-namespace `default_ttl_seconds` gauge is deleted once no sets survive in that namespace.
 
@@ -352,8 +352,8 @@ Each entry targets one namespace/set. In auto-discovery mode they act as per-set
 |-----|------|-------------|
 | `namespace` | string | Aerospike namespace. |
 | `set` | string | Set name. Use `null` for namespace-level scan (all records including null set). |
-| `recordCount` | int | Stop scanning after this many exported records. `-1` = no cap. |
-| `scanPercent` | float | Percentage of data to scan (approximated via `MaxRecords`). `0` or `-1` = disabled. Works alongside `recordCount`; scan stops at whichever limit is reached first. |
+| `recordCount` | int | Limit records inspected per scan, including permanent records. `-1` or `0` = no cap. |
+| `scanPercent` | float | Percentage of local primary records to scan. `0` or `-1` disables sampling. The smaller of the sample and `recordCount` limits both the SDK request and client processing. |
 | `reportCount` | int | Log progress every N exported records (when `verbose: true`). |
 | `scanTotalTimeout` | string | Go duration (e.g. `20m`, `1h30s`). Total scan timeout. |
 | `scanSocketTimeout` | string | Per-socket timeout. |
@@ -369,6 +369,13 @@ Each entry targets one namespace/set. In auto-discovery mode they act as per-set
 | `ttlCountsQuantileTargets` | []float64 | Quantile targets for TTL-by-counts summaries. Overrides `quantileTargets` for this dimension. Set to `[]` to disable. |
 | `sizeQuantileTargets` | []float64 | Quantile targets for record-size summaries. Overrides `quantileTargets` for this dimension. Set to `[]` to disable. |
 | `ttlBytesQuantileTargets` | []float64 | Quantile targets for TTL-weighted-by-bytes summaries. Overrides `quantileTargets` for this dimension. Set to `[]` to disable. |
+
+Percentage sampling estimates a set's local primary records by dividing local
+objects by the effective replication factor. For setless records, it subtracts
+named-set objects first. A static whole-namespace scan uses the primary count
+directly. Fractional sample sizes round down with a minimum of one. Missing
+or inconsistent counters fail that scan. Estimates can vary with partition
+ownership and concurrent updates.
 
 ## Debug logging
 
@@ -427,7 +434,7 @@ short-lived certificates inside Docker, scans an Enterprise server as a read-onl
 PKI user and verifies rejection of a CA-signed identity with no database account.
 A two-node Community Edition cluster checks local-node selection from a remote
 seed, 25% sampling, record caps, throttling and scan timeout behavior. Replication
-factor one makes each node's records distinct. The script removes its temporary
+factor one makes each node's records distinct. A second namespace uses replication factor two to exercise combined caps, permanent records, tiny samples and setless estimates. The script removes its temporary
 network, certificates and containers on exit.
 
 ### Other `just` recipes
