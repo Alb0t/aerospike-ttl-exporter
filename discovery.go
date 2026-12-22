@@ -187,6 +187,49 @@ func setlessCount(ctx context.Context, n *as.Node, ns string, namedSets []string
 	return remaining, nil
 }
 
+// A positive difference can be caused by concurrent deletes, and a negative
+// one by inserts. Confirm membership on this node before adding a synthetic
+// series. Even an exact zero needs confirmation before pruning a live series.
+// An inconclusive probe must not block named sets or change prior membership.
+func includeSetless(previous bool, count int64, countErr error, probe func() (bool, error)) (bool, error) {
+	if !previous && countErr == nil && count == 0 {
+		return false, nil
+	}
+	found, err := probe()
+	if err != nil {
+		return previous, err
+	}
+	return found, nil
+}
+
+// MaxRecords bounds returned matches, not records visited by the server.
+// Bound the cost of searching a sparse namespace with a short deadline too.
+func (e *exporter) probeSetless(ctx context.Context, n *as.Node, ns string) (bool, error) {
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	p := scanPolicy(monconf{Set: NullSet, Recordcount: 1}, timeouts{scanTotal: time.Second, scanSocket: time.Second}, 0)
+	p.MaxRetries = 0
+	recs, err := e.client.ScanNode(p, n, ns, "")
+	if err != nil {
+		return false, err
+	}
+	select {
+	case <-ctx.Done():
+		cancelScan(recs)
+		return false, ctx.Err()
+	case result, ok := <-recs.Results():
+		if !ok {
+			return false, nil
+		}
+		cancelScan(recs)
+		if result.Err != nil {
+			return false, result.Err
+		}
+		return true, nil
+	}
+}
+
 // discoverDefaultTTL reads the namespace default-ttl in seconds (0 = never).
 func discoverDefaultTTL(ctx context.Context, n *as.Node, ns string) (int, error) {
 	raw, err := reqInfo(ctx, n, "namespace/"+ns)
@@ -289,14 +332,19 @@ func (e *exporter) discoverNamespaceSets(ctx context.Context, n *as.Node, ns str
 	// records; otherwise a set="" scan would just re-cover the named sets (it is
 	// namespace-wide) and double-count. The scan itself is filtered to set-less
 	// records server-side (see scanPolicy).
-	setless, err := setlessCount(ctx, n, ns, setNames)
+	count, countErr := setlessCount(ctx, n, ns, setNames)
+	_, previous := e.registry.get(nsSetKey(ns, NullSet))
+	setless, err := includeSetless(previous, count, countErr, func() (bool, error) { return e.probeSetless(ctx, n, ns) })
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if err != nil {
-		return nil, err
+		logrus.Warnf("Discovery: setless check for %s failed, retaining prior membership: %v", ns, err)
 	}
 	for i, name := range setNames {
 		setNames[i] = namedSetLabel(name)
 	}
-	if setless > 0 {
+	if setless {
 		setNames = append(setNames, NullSet)
 	} else {
 		logrus.Debugf("Discovery: %s — no set-less records, skipping null set", ns)

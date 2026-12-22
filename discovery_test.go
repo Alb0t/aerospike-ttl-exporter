@@ -477,3 +477,33 @@ func TestInvalidLiveHistogram(t *testing.T) {
 		}
 	}
 }
+
+func TestIncludeSetless(t *testing.T) {
+	failed := context.DeadlineExceeded
+	for _, tc := range []struct {
+		name        string
+		previous    bool
+		count       int64
+		countErr    error
+		found       bool
+		probeErr    error
+		want, probe bool
+	}{
+		{"empty fast path", false, 0, nil, false, nil, false, false},
+		{"concurrent inserts", false, 0, failed, true, nil, true, true},
+		{"concurrent deletes", false, 1, nil, false, nil, false, true},
+		{"positive confirmed", false, 1, nil, true, nil, true, true},
+		{"timeout preserves existing", true, 0, nil, false, failed, true, true},
+		{"timeout creates nothing", false, 2, nil, false, failed, false, true},
+		{"zero during writes", true, 0, nil, true, nil, true, true},
+		{"last record gone", true, 0, nil, false, nil, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			called := false
+			got, err := includeSetless(tc.previous, tc.count, tc.countErr, func() (bool, error) { called = true; return tc.found, tc.probeErr })
+			if called != tc.probe || got != tc.want || err != tc.probeErr {
+				t.Fatalf("membership=%v probe=%v err=%v", got, called, err)
+			}
+		})
+	}
+}

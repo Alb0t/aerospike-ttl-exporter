@@ -366,3 +366,69 @@ func TestExporter(t *testing.T) {
 	m.absent(t, other, "")
 	stop(syscall.SIGTERM)
 }
+
+// Continuously grow or shrink named sets during cold discovery. An independent
+// namespace must become scannable too, and no setless series may appear.
+func TestBusyDiscovery(t *testing.T) {
+	if os.Getenv("TTL_E2E_DISPOSABLE") != "1" {
+		t.Skip("requires disposable server")
+	}
+	c := connect(t)
+	put(t, c, "other", "quiet", "seed", 900, 16)
+	const sets = 40
+	key := func(t *testing.T, i int) *as.Key {
+		k, err := as.NewKey("test", fmt.Sprintf("busy%d", i%sets), i)
+		check(t, err)
+		return k
+	}
+	for i := range sets {
+		check(t, c.Put(nil, key(t, i), as.BinMap{"v": 1}))
+	}
+	config := t.TempDir() + "/busy.yaml"
+	check(t, os.WriteFile(config, []byte(`service:
+  autoDiscover: true
+  frequencySecs: 1
+  discoveryIntervalSecs: 1
+  discoveryDefaults:
+    recordCount: 1
+    quantileTargets: []
+    ttlBuckets: {mode: static, static: [600s, 1800s]}
+`), 0600))
+	for _, phase := range []string{"insert", "delete"} {
+		t.Run(phase, func(t *testing.T) {
+			// Keep writes going while repeatedly checking the HTTP endpoint.
+			stop := start(t, config)
+			defer stop(syscall.SIGTERM)
+			quiet := series{"other", "quiet"}.key("scan_last_updated")
+			busy := series{"test", "busy39"}.key("scan_last_updated")
+			deadline := time.Now().Add(8 * time.Second)
+			var first float64
+			for i := sets; time.Now().Before(deadline); i++ {
+				if phase == "insert" {
+					check(t, c.Put(nil, key(t, i), as.BinMap{"v": 1}))
+				} else {
+					removed, err := c.Delete(nil, key(t, i))
+					check(t, err)
+					if i == sets && !removed {
+						t.Fatal("no seeded record to delete")
+					}
+				}
+				if i%100 != 0 {
+					continue
+				}
+				m, err := scrape()
+				if err != nil {
+					continue
+				}
+				m.absent(t, series{"test", "NULLSET"}, "")
+				if m[busy] > 0 && m[quiet] > 0 {
+					if first > 0 && m[quiet] > first {
+						return
+					}
+					first = m[quiet]
+				}
+			}
+			t.Fatal("did not complete scans in both namespaces during writes")
+		})
+	}
+}
