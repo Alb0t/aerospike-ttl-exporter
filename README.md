@@ -330,12 +330,19 @@ See `conf.yaml` for a fully commented example, or the ready-to-edit configs in [
 | `verbose` | bool | Enable debug-level logging. |
 | `username` | string | Aerospike username (omit if auth not enabled). |
 | `password` | string | Aerospike password (only considered if `username` is set). |
+| `authMode` | string | Set to `pki` for client certificate authentication. Omit for the existing username/password or unauthenticated connection. |
+| `tlsName` | string | Server certificate name for the seed node. Required for `pki`. |
+| `tlsCAFile` | string | Path to the PEM CA bundle used to verify server certificates. Required for `pki`. |
+| `tlsCertFile` | string | Path to the PEM client certificate chain. Required for `pki`. |
+| `tlsKeyFile` | string | Path to the PEM client private key. Required for `pki`. |
 | `autoDiscover` | bool | Enable auto-discovery mode. |
 | `discoveryIntervalSecs` | int | Seconds between discovery/re-fit passes. Defaults to `frequencySecs` if unset or `<= 0`. |
 | `discoveryBucketCount` | int | Number of linear TTL bins per discovered set. |
 | `discoveryRangePaddingPct` | int | Percentage to extend each fitted range's top edge for headroom. `0` = none. |
 | `discoveryOutlierPct` | float | Minimum percentage of a set's total records a live-histogram bucket must hold to count as populated when fitting the TTL range. Buckets below the threshold are treated as outlier noise and excluded from the min/max fit, so a handful of stray records can't blow out the bucket resolution. `0` = no filtering. |
 | `discoveryDefaults` | monconf | Base scan/perf/feature settings applied to every discovered set (same shape as a `monitor:` entry, minus `namespace`/`set`). |
+
+For PKI, use the database TLS service port as `aerospikePort` and omit `username` and `password`. The server maps the client certificate CN to an Aerospike user. The client uses the server's advertised TLS endpoints for cluster peers. Auto-discovery and scans share this client. Restart the exporter after rotating the client certificate or CA bundle so active connections pick up the new files.
 
 ### `monitor:` entries
 

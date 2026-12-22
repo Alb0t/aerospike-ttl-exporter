@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"flag"
+	"fmt"
 	"net/http"
 	"os"
 	"os/signal"
@@ -13,7 +15,15 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
+var supportsPKI = flag.Bool("supports-pki", false, "Report PKI support and exit without loading configuration")
+
 func main() {
+	flag.Parse()
+	if *supportsPKI {
+		fmt.Println("pki")
+		return
+	}
+
 	// Initialize config, metrics, Aerospike connection, and scheduler.
 	jobs := setup()
 	//This section will start the HTTP server and expose
