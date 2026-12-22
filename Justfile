@@ -63,14 +63,11 @@ build:
     source scripts/docker-go.sh
     docker_go -e CGO_ENABLED=0 -e GOOS=linux -e GOARCH=amd64 -- go build -ldflags="-s -w" -o {{binary}} .
 
-# ULTIMATE SAFETY TEST: hermetic docker proof the exporter never writes (gen stable), with a negative control proving the test can detect a write
-gen-check:
-    ./scripts/gen-stability-test.sh
-
-# Functional, recovery, PKI and multi-node tests against disposable servers
+# Functional, recovery, PKI, multi-node and read-only tests (requires curl)
 e2e:
     bash scripts/e2e/run.sh
     bash scripts/e2e/parity.sh
+    bash scripts/gen-stability-test.sh
 
 # Live load, scrape latency, shutdown under backpressure and metadata timeout
 stress:

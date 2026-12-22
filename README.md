@@ -406,7 +406,7 @@ writes. A read touch can extend a TTL without changing the record generation.
 It checks that the exporter leaves the TTL unchanged or decreasing, then
 verifies that the same metadata operation using server defaults resets the TTL.
 
-`scripts/gen-stability-test.sh` separately checks record generations. It spins up an ephemeral enterprise-edition Aerospike in Docker (single-node, no license needed), seeds 10 canary records with a positive TTL, runs the real exporter binary with all histogram types enabled (`expiry_count_hist`, `expiry_bytes_hist`, `size_bytes_hist`), then:
+The final step of `just e2e` runs `scripts/gen-stability-test.sh` to check record generations. It spins up an ephemeral enterprise-edition Aerospike in Docker (single-node, no license needed), seeds 10 canary records with a positive TTL, runs the real exporter binary with all histogram types enabled (`expiry_count_hist`, `expiry_bytes_hist`, `size_bytes_hist`), then:
 
 1. Scrapes `/metrics` and asserts every histogram has `>= 10` observations (for `expiry_bytes_hist`, whose `_count` is total bytes, 10 canaries trivially clear this) — the exporter must actually produce histograms for the gen check to be meaningful.
 2. Re-reads `gen` for all 10 canaries. Any change = exporter wrote (FAIL).
@@ -416,9 +416,8 @@ verifies that the same metadata operation using server defaults resets the TTL.
 
 ```bash
 just test        # unit tests: bucket resolvers, gauges, discovery, config decode
-just e2e         # metric correctness, discovery, recovery and shutdown
+just e2e         # metrics, discovery, recovery, PKI, clustering and read-only checks (requires curl)
 just stress      # load, scrape latency, active shutdown and metadata timeout
-just gen-check   # e2e read-only proof (requires curl)
 just coverage    # unit and live suites with combined statement coverage
 ```
 
@@ -435,8 +434,7 @@ setless records during discovery, then interrupts another active scan with
 a cold database restart that clears the old set metadata. The test checks that the
 same exporter keeps serving the last successful results during the outage,
 drops vanished sets and scans new records after recovery. It also checks clean
-shutdown on SIGINT and SIGTERM. `just gen-check` independently runs the
-read-only safety test described above.
+shutdown on SIGINT and SIGTERM.
 
 The second part of `just e2e` runs `bash scripts/e2e/parity.sh`. It generates
 short-lived certificates inside Docker, scans an Enterprise server as a read-only
