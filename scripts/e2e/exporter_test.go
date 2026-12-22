@@ -56,6 +56,12 @@ func put(t *testing.T, c *as.Client, ns, set, key string, ttl uint32, length int
 
 func start(t *testing.T, config string) func(syscall.Signal) {
 	t.Helper()
+	_, _, stop := launch(t, config)
+	return stop
+}
+
+func launch(t *testing.T, config string) (int, string, func(syscall.Signal)) {
+	t.Helper()
 	log, err := os.CreateTemp(t.TempDir(), "exporter")
 	check(t, err)
 	cmd := exec.Command("/tmp/exporter", "-configFile", config)
@@ -71,7 +77,7 @@ func start(t *testing.T, config string) func(syscall.Signal) {
 			t.Log(string(data))
 		}
 	})
-	return func(sig syscall.Signal) {
+	return cmd.Process.Pid, log.Name(), func(sig syscall.Signal) {
 		t.Helper()
 		check(t, cmd.Process.Signal(sig))
 		select {

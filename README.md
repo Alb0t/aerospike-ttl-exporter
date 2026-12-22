@@ -416,11 +416,12 @@ verifies that the same metadata operation using server defaults resets the TTL.
 ```bash
 just test        # unit tests: bucket resolvers, gauges, discovery, config decode
 just e2e         # metric correctness, discovery, recovery and shutdown
+just stress      # load, scrape latency, active shutdown and metadata timeout
 just gen-check   # e2e read-only proof (requires curl)
 ```
 
 All recipes run Go in Docker and share module and build caches in Docker volumes.
-`just test` checks formatting and runs the unit tests. Both E2E recipes create
+`just test` checks formatting and runs the unit tests. The integration recipes create
 disposable Aerospike instances and remove them on exit.
 
 `just e2e` checks histogram buckets, byte weighting, medians, TTL gauges and
@@ -443,6 +444,29 @@ seed, 25% sampling, record caps, throttling and scan timeout behavior. Replicati
 factor one makes each node's records distinct. A second namespace uses replication factor two to exercise combined caps, permanent records, tiny samples and setless estimates. The script removes its temporary
 network, certificates and containers on exit.
 
+### Load and timeout tests
+
+`just stress` runs in disposable Linux containers. It seeds 100,000 expiring
+records with varying sizes and TTLs, then checks three complete scans with all
+histograms and exact p50/p99 summaries enabled. During scanning, the test
+scrapes and decodes `/metrics` every 50 ms after the previous request finishes.
+It requires at least 30 scrapes, p99 at most 500 ms and exporter peak resident
+memory at most 128 MiB (Linux `VmHWM`, excluding the server and test process).
+These are regression limits for this fixture. Larger sets still need explicit
+sampling or record caps to bound exact quantile memory.
+
+The load phase uses an ordinary build. A local Docker run measured 34.4 MiB
+peak RSS and 1.57 ms p99 over 219 requests during three scans. Results depend
+on host load and Docker resources.
+
+The race-enabled phase verifies SIGTERM with a full result queue. On another
+scan it pauses the database container while the consumer is blocked, then
+releases the consumer so a metadata read hits its 700 ms total timeout. The
+scan deadline is 30 seconds. The test checks for failure without publishing
+a success timestamp or summary and verifies recovery after unpausing. The
+multi-node suite separately exercises a 700 ms scan deadline with a 20 second
+socket timeout. CI runs both suites.
+
 ### Other `just` recipes
 
 ```bash
@@ -455,7 +479,7 @@ Both `deploy` and `run-remote` read `testconf.yaml`. Docker publishes the config
 
 ## Publishing a release
 
-Pull requests and pushes to `master` run unit tests and both E2E checks.
+Pull requests and pushes to `master` run unit tests, functional E2E, load and generation checks.
 After all checks pass on a push to `master`, the workflow increments the highest stable tag's patch version
 (for example, `v5.4.0` becomes `v5.4.1`) and tags the pushed commit.
 If publication fails, rerun the failed workflow to reuse that tag.

@@ -71,3 +71,7 @@ gen-check:
 e2e:
     bash scripts/e2e/run.sh
     bash scripts/e2e/parity.sh
+
+# Live load, scrape latency, shutdown under backpressure and metadata timeout
+stress:
+    bash scripts/e2e/stress.sh

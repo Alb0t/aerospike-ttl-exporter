@@ -374,7 +374,7 @@ func (r recordReader) drainScan(ctx context.Context, recs *as.Recordset, limit i
 			return c, ctx.Err()
 		}
 		if verbose && element.ReportCount > 0 && c.exported%element.ReportCount == 0 {
-			logrus.WithFields(logrus.Fields{"namespace": element.Namespace, "set": element.Set, "exported": c.exported}).Info("Scan progress")
+			logrus.WithContext(ctx).WithFields(logrus.Fields{"namespace": element.Namespace, "set": element.Set, "exported": c.exported, "queued": len(results), "capacity": cap(results)}).Info("Scan progress")
 		}
 		if rec.Err != nil {
 			cancelScan(recs)

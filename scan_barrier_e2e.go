@@ -21,11 +21,17 @@ func init() {
 }
 func (scanBarrier) Levels() []log.Level { return []log.Level{log.InfoLevel} }
 func (scanBarrier) Fire(e *log.Entry) error {
-	if e.Message != "Scan progress" || e.Data["exported"] != 10 {
+	if e.Message != "Scan progress" {
 		return nil
 	}
 	set := e.Data["set"]
-	if set != "NULLSET" && set != "late" {
+	if set == "pressure" {
+		// A receive just freed one slot, and a blocked sender can already
+		// have refilled it. Wait for an actually full queue.
+		if e.Data["queued"] != e.Data["capacity"] || e.Data["capacity"] == 0 {
+			return nil
+		}
+	} else if (set != "NULLSET" && set != "late") || e.Data["exported"] != 10 {
 		return nil
 	}
 	path := fmt.Sprintf("/tmp/pause-%s", set)
@@ -39,7 +45,11 @@ func (scanBarrier) Fire(e *log.Entry) error {
 		if _, err := os.Stat(path + ".paused"); os.IsNotExist(err) {
 			return nil
 		}
-		time.Sleep(20 * time.Millisecond)
+		select {
+		case <-e.Context.Done():
+			return nil
+		case <-time.After(20 * time.Millisecond):
+		}
 	}
 	panic("scan barrier timed out: " + path)
 }

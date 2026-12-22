@@ -161,7 +161,7 @@ func TestCluster(t *testing.T) {
 		m.expect(t, s.key("expiry_count_hist_count", "ttlUnit", "seconds"), 30)
 	})
 	t.Run("timeout", func(t *testing.T) {
-		m := run(t, "    recordsPerSecond: 10\n    scanTotalTimeout: 700ms\n    scanSocketTimeout: 700ms")
+		m := run(t, "    recordsPerSecond: 10\n    scanTotalTimeout: 700ms\n    scanSocketTimeout: 20s")
 		elapsed := m[s.key("scan_time_seconds")]
 		if elapsed < 0.4 || elapsed > 5 {
 			t.Errorf("unexpected timeout duration: %.3fs", elapsed)
