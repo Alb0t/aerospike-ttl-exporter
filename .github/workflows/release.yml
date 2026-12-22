@@ -2,8 +2,11 @@ name: Release
 
 on:
   push:
-    tags:
-      - 'v[0-9]+.[0-9]+.[0-9]+'
+    branches: [master]
+
+concurrency:
+  group: release-master
+  queue: max
 
 permissions:
   contents: write
@@ -15,13 +18,26 @@ jobs:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
-          persist-credentials: false
 
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
 
       - run: go test ./...
+
+      - name: Tag the tested commit
+        run: |
+          stable='^v[0-9]+\.[0-9]+\.[0-9]+$'
+          # Reuse the tag when retrying a failed publication.
+          if git tag --points-at HEAD | grep -E "$stable"; then
+            exit 0
+          fi
+
+          latest=$(git tag --sort=-version:refname | grep -E "$stable" | sed -n '1p')
+          patch=${latest##*.}
+          next="${latest%.*}.$((patch + 1))"
+          git tag "$next"
+          git push origin "refs/tags/$next"
 
       - uses: goreleaser/goreleaser-action@v6
         with:

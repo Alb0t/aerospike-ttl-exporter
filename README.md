@@ -412,18 +412,14 @@ Set `AS_USER`/`AS_PASS` env vars to override Aerospike credentials for `deploy` 
 
 ## Publishing a release
 
-Push a new stable tag (`vMAJOR.MINOR.PATCH`) on the commit you want to release.
-For example, if the next version is `v5.4.1`, run the following commands.
+Every push to `master`, including a pull request merge, runs the Go tests.
+If they pass, the workflow increments the highest stable tag's patch version
+(for example, `v5.4.0` becomes `v5.4.1`) and tags the pushed commit.
+If publication fails, rerun the failed workflow to reuse that tag.
 
-```bash
-git tag v5.4.1
-git push origin v5.4.1
-```
-
-GitHub Actions runs the Go tests, then uses GoReleaser to publish Linux and
-macOS archives for AMD64 and ARM64, Linux DEB and RPM packages, and
-`checksums.txt` to [GitHub Releases](https://github.com/Alb0t/aerospike-ttl-exporter/releases).
-Branch pushes and prerelease tags do not trigger publication.
+GoReleaser publishes Linux and macOS archives for AMD64 and ARM64, Linux DEB
+and RPM packages, and `checksums.txt` to [GitHub Releases](https://github.com/Alb0t/aerospike-ttl-exporter/releases).
+Pushing a tag alone does not trigger a release.
 
 ## Migration (breaking rename)
 
