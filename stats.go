@@ -8,8 +8,6 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	asl "github.com/aerospike/aerospike-client-go/v6/logger"
@@ -18,18 +16,15 @@ import (
 	logrus "github.com/sirupsen/logrus"
 )
 
-// client is read concurrently by the scan and discovery schedulers and
-// replaced by aeroInit on reconnect; the atomic pointer makes the unlocked
-// reads safe, while aeroMu serializes the (re)connects themselves.
-var client atomic.Pointer[as.Client]
+// Initialized before either scheduler starts. The client tends its seed hosts
+// and reconnects after an outage without replacing the shared client.
+var client *as.Client
 var scanpol = as.NewScanPolicy()
 var policy = as.NewPolicy()
 var infoPolicy = as.NewInfoPolicy()
 var buf bytes.Buffer
-var backoff = 1.0
 var measureOps []*as.Operation
 var opPolicy *as.WritePolicy
-var aeroMu sync.Mutex // serializes aeroInit so the two schedulers don't race to reconnect
 
 const NON_EXPIRABLE_TTL_VALUE = 4294967295
 
@@ -65,18 +60,7 @@ func findLocalIps() error {
 	return nil
 }
 
-func aeroInit() error {
-	// Both the scan scheduler and the discovery scheduler can call aeroInit
-	// concurrently; aeroMu serializes the (re)connects while the atomic client
-	// pointer keeps concurrent readers safe. If a peer already (re)connected
-	// while we waited on the lock, reuse that healthy connection rather than
-	// churning it.
-	aeroMu.Lock()
-	defer aeroMu.Unlock()
-	if c := client.Load(); c != nil && c.IsConnected() {
-		return nil
-	}
-
+func aeroInit() {
 	logger := log.New(&buf, "AerospikeLogger: ", log.LstdFlags|log.Lshortfile)
 	logger.SetOutput(os.Stdout)
 	asl.Logger.SetLogger(logger)
@@ -89,19 +73,16 @@ func aeroInit() error {
 	clientPolicy, seed, err := config.Service.connectionPolicy()
 	if err != nil {
 		logrus.Fatal("Invalid Aerospike connection configuration: ", err)
-		return err
 	}
 	logrus.Info("Connecting to ", seed, "...")
 	c, err := as.NewClientWithPolicyAndHost(clientPolicy, seed)
 
 	if err != nil || !c.IsConnected() {
 		logrus.Fatal("Exception while establishing connection:", err)
-		return err
 	}
-	client.Store(c)
+	client = c
 	logrus.Info("Connected:", c.IsConnected())
 	scanpol.IncludeBinData = false
-	return nil
 }
 
 func getReplicationFactor(n *as.Node, ns string) int64 {
@@ -131,33 +112,10 @@ func countSet(n *as.Node, ns string, set string) int64 {
 	}
 }
 
-func infoSanityCheck(n *as.Node) {
-	info, err := n.RequestInfo(infoPolicy, "status")
-	if backoff < 1 {
-		backoff = 1 // dont let this go to 0
-	}
-	if err != nil || info["status"] != "ok" {
-		logrus.Error("Sanity check failed, calling aeroInit. Status reported as:", info["status"], err)
-		e := aeroInit()
-		if e != nil {
-			logrus.Fatal("AeroInit failed:", e)
-		}
-		n = getLocalNode()
-		backoff = backoff * 1.2
-		backoffTime := time.Duration(backoff) * time.Second
-		logrus.Warn("Retrying sanityCheck with backoff:", backoff)
-		time.Sleep(backoffTime)
-		infoSanityCheck(n) // try again... forever?
-	} else {
-		backoff = backoff * 0.8
-	}
-}
-
 func getCount(n *as.Node, statKey string, cmd string, single bool) int64 {
 	// get count of some asinfo command
 	// use single=true to break on the first match found, or single=false to get sum of all matches
 	// infop := as.NewInfoPolicy()
-	infoSanityCheck(n)
 	var count int64
 	info, err := n.RequestInfo(infoPolicy, cmd)
 	if err != nil {
@@ -185,24 +143,18 @@ func getCount(n *as.Node, statKey string, cmd string, single bool) int64 {
 	return count
 }
 
-func nodeWarmup(n *as.Node) {
-	logrus.Debug("Warming up node..")
-	warmCount, err := n.WarmUp(5)
-	if err != nil {
-		logrus.Fatal("Error during node warmup", err)
-	}
-	logrus.Debug("Warmed up connections: ", warmCount)
-}
-
 func getLocalNode() *as.Node {
 	logrus.Debug("Finding local node.")
 	var localNode *as.Node
-	c := client.Load()
-	if c == nil {
+	c := client
+	if c == nil || !c.IsConnected() {
 		return nil
 	}
 	logrus.Debug("Fetching membership list..")
 	nodes := c.GetNodes()
+	if len(nodes) == 0 {
+		return nil
+	}
 	logrus.Debug("Looping through active cluster nodes")
 	if config.Service.SkipNodeCheck {
 		localNode = nodes[0]
@@ -325,15 +277,14 @@ func measureRecordSize(client *as.Client, key *as.Key, operations []*as.Operatio
 		if ok && aerr.ResultCode == types.KEY_NOT_FOUND_ERROR {
 			logrus.Debug("Key not found error. Record was probably deleted or evicted/expired between scan time and metadata read time.")
 			return 0, as.ErrKeyNotFound
-		} else {
-			logrus.Fatal(err)
 		}
+		return 0, err
 	}
 
 	recordsize, rok := record.Bins["recordsize"].(int)
 
 	if !rok {
-		logrus.Error("Could not convert 'recordsize' to int")
+		return 0, fmt.Errorf("invalid recordsize: %T", record.Bins["recordsize"])
 	}
 
 	return recordsize, err
@@ -388,68 +339,46 @@ func (r *ttlRange) publish(namespace, set string) {
 	maxTTLGauge.WithLabelValues(namespace, set).Set(float64(r.max))
 }
 
-// processRecord folds one successfully-scanned record into the histograms and
-// the ttl range, returning true when the record was expirable (and thus counted
-// toward the exported total). Non-expirable records are skipped.
-func processRecord(rec *as.Result, element monconf, hs *histSet, ttls *ttlRange) bool {
-	needsSize := element.SizeHistogramEnabled || (hs.quantiles != nil && hs.quantiles.needsSize())
-	if rec.Record.Expiration == NON_EXPIRABLE_TTL_VALUE {
-		if needsSize {
-			recordsize, err := measureRecordSize(client.Load(), rec.Record.Key, measureOps, opPolicy)
-			if err != nil && err != as.ErrKeyNotFound {
-				logrus.Errorf("Failure fetching record size. Err: %v", err)
+// processRecord includes permanent records in size metrics only. Return any
+// metadata failure so an incomplete scan cannot replace the last good summaries.
+func processRecord(rec *as.Result, element monconf, hs *histSet, ttls *ttlRange) (bool, error) {
+	expirable := rec.Record.Expiration != NON_EXPIRABLE_TTL_VALUE
+	needsSize := element.SizeHistogramEnabled || (expirable && element.TTLBytesHistogramEnabled) || (hs.quantiles != nil && hs.quantiles.needsSize())
+	var size int
+	if needsSize {
+		var err error
+		size, err = measureRecordSize(client, rec.Record.Key, measureOps, opPolicy)
+		if err != nil && err != as.ErrKeyNotFound {
+			return false, err
+		}
+		if size > 0 {
+			if hs.sizes != nil {
+				hs.sizes.WithLabelValues().Observe(float64(size))
 			}
-			if recordsize != 0 {
-				if element.SizeHistogramEnabled && hs.sizes != nil {
-					hs.sizes.WithLabelValues().Observe(float64(recordsize))
-				}
-				if hs.quantiles != nil {
-					hs.quantiles.observeSize(float64(recordsize))
-				}
+			if hs.quantiles != nil {
+				hs.quantiles.observeSize(float64(size))
 			}
 		}
-		return false
 	}
+	if !expirable {
+		return false, nil
+	}
+
 	ttls.observe(rec.Record.Expiration)
-	modifier := hs.modifier
-	if modifier < 1 {
-		modifier = 1
-	}
-	expireTime := float64(rec.Record.Expiration) / float64(modifier)
+	expireTime := float64(rec.Record.Expiration) / float64(max(1, hs.modifier))
 	if hs.counts != nil {
 		hs.counts.WithLabelValues().Observe(expireTime)
 	}
+	if hs.bytes != nil {
+		hs.bytes.addWeight(expireTime, size)
+	}
 	if hs.quantiles != nil {
 		hs.quantiles.observeTTL(expireTime)
+		if size > 0 {
+			hs.quantiles.observeTTLWithSize(expireTime, float64(size))
+		}
 	}
-	observeRecordSize(rec, element, hs, expireTime)
-	return true
-}
-
-// observeRecordSize reads the record's size (a metadata-only, read-only Operate)
-// and feeds the expiry-bytes/size histograms when enabled. The read is skipped entirely
-// when neither histogram is enabled, avoiding a per-record server round-trip.
-func observeRecordSize(rec *as.Result, element monconf, hs *histSet, expireTime float64) {
-	quantilesNeedSize := hs.quantiles != nil && hs.quantiles.needsSize()
-	if !element.TTLBytesHistogramEnabled && !element.SizeHistogramEnabled && !quantilesNeedSize {
-		return
-	}
-	// no-op "Operation"/"Expression" returning metadata only; should not incur IO
-	// expense and does not mutate the record (opPolicy carries TTLDontUpdate).
-	recordsize, err := measureRecordSize(client.Load(), rec.Record.Key, measureOps, opPolicy)
-	if err != nil && err != as.ErrKeyNotFound { // key-not-found is debug-logged earlier and non-fatal.
-		logrus.Errorf("Failure fetching record size. Err: %v", err)
-	}
-	if element.TTLBytesHistogramEnabled && hs.bytes != nil {
-		hs.bytes.addWeight(expireTime, recordsize)
-	}
-	if element.SizeHistogramEnabled && hs.sizes != nil && recordsize != 0 {
-		hs.sizes.WithLabelValues().Observe(float64(recordsize))
-	}
-	if hs.quantiles != nil && recordsize != 0 {
-		hs.quantiles.observeSize(float64(recordsize))
-		hs.quantiles.observeTTLWithSize(expireTime, float64(recordsize))
-	}
+	return true, nil
 }
 
 // applyScanPolicy configures the shared scan/read policies for one set's scan:
@@ -495,28 +424,14 @@ func sampledMaxRecords(element monconf, localNode *as.Node, namespace, set strin
 	return sampleRecCount
 }
 
-// ensureNode (re)connects the client if needed and returns the local node. The
-// returned string is a non-empty updateStats error message when no usable local
-// node is available; an empty string means localNode is set.
-func ensureNode() (*as.Node, string) {
-	if c := client.Load(); c == nil || !c.IsConnected() {
-		if err := aeroInit(); err != nil {
-			return nil, "Failure during aeroInit()."
-		}
-	}
-	localNode := getLocalNode()
-	nodeWarmup(localNode)
-	if localNode == nil {
-		return nil, "Did not find self in node list"
-	}
-	return localNode, ""
-}
-
 func updateStats(namespace string, set string, element monconf, hs *histSet) string {
 	logrus.Debug("Running:", running.Load())
-	localNode, msg := ensureNode()
-	if msg != "" {
-		return msg
+	localNode := getLocalNode()
+	if localNode == nil {
+		return "No connected local Aerospike node"
+	}
+	if _, err := localNode.WarmUp(5); err != nil {
+		return fmt.Sprintf("Node warmup failed: %v", err)
 	}
 
 	logrus.WithFields(logrus.Fields{
@@ -525,7 +440,7 @@ func updateStats(namespace string, set string, element monconf, hs *histSet) str
 	}).Info("Begin scan/inspection.")
 	applyScanPolicy(element, localNode, namespace, set)
 
-	recs, err := client.Load().ScanNode(scanpol, localNode, namespace, scanSet(set))
+	recs, err := client.ScanNode(scanpol, localNode, namespace, scanSet(set))
 	var ttls ttlRange
 
 	if msg := scanErrMsg(namespace, set, err); msg != "" {
@@ -540,7 +455,10 @@ func updateStats(namespace string, set string, element monconf, hs *histSet) str
 	if element.TTLBytesHistogramEnabled || element.SizeHistogramEnabled || quantilesNeedSize {
 		measureOps, opPolicy = initRecSizeVars()
 	}
-	counts := drainScan(recs, element, hs, &ttls)
+	counts, scanErr := drainScan(recs, element, hs, &ttls)
+	if scanErr != nil {
+		return scanErrMsg(namespace, set, scanErr)
+	}
 	ttls.publish(namespace, set)
 	logrus.WithFields(logrus.Fields{
 		"total(records exported)": counts.exported,
@@ -557,29 +475,26 @@ type scanCounts struct {
 	inspected int // records pulled from the scan (incl. non-expirable)
 }
 
-// countRecord folds one successfully-scanned record into the tallies: it always
-// counts toward inspected, and toward exported when the record was expirable.
-func (c *scanCounts) countRecord(rec *as.Result, element monconf, hs *histSet, ttls *ttlRange) {
-	c.inspected++
-	if processRecord(rec, element, hs, ttls) {
-		c.exported++
-	}
-}
-
 // drainScan iterates one node's scan result set, feeding each record through
 // processRecord, and stops early once the configured Recordcount cap is hit.
-func drainScan(recs *as.Recordset, element monconf, hs *histSet, ttls *ttlRange) scanCounts {
+func drainScan(recs *as.Recordset, element monconf, hs *histSet, ttls *ttlRange) (scanCounts, error) {
 	var c scanCounts
 	for rec := range recs.Results() {
 		if config.Service.Verbose && element.ReportCount > 0 && c.exported%element.ReportCount == 0 {
 			logrus.Info("Processed ", c.exported, " records...")
 		}
 		if rec.Err != nil {
-			logrus.Error("Error while inspecting scan results: ", rec.Err)
-			logrus.Warn("Sleeping 140s since we hit an error to allow any pending scan to clear out.")
-			time.Sleep(140 * time.Second)
-		} else {
-			c.countRecord(rec, element, hs, ttls)
+			recs.Close()
+			return c, rec.Err
+		}
+		c.inspected++
+		expirable, err := processRecord(rec, element, hs, ttls)
+		if err != nil {
+			recs.Close()
+			return c, err
+		}
+		if expirable {
+			c.exported++
 		}
 		if element.Recordcount != -1 && c.exported >= element.Recordcount {
 			logrus.Debug("Retrieved ", c.exported, " records. Which is >= the limit specified of ", element.Recordcount, ". Will terminate query now.")
@@ -587,5 +502,5 @@ func drainScan(recs *as.Recordset, element monconf, hs *histSet, ttls *ttlRange)
 			break
 		}
 	}
-	return c
+	return c, nil
 }

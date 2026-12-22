@@ -200,12 +200,6 @@ func discoverTTLHistogram(n *as.Node, ns, set string) (bucketWidthSec int, bucke
 // and atomically publish the list for the scan runner. It is the scheduled
 // discovery tick and is also run once synchronously at startup.
 func runDiscovery() {
-	if c := client.Load(); c == nil || !c.IsConnected() {
-		if e := aeroInit(); e != nil {
-			logrus.Error("Discovery: aeroInit failed:", e)
-			return
-		}
-	}
 	n := getLocalNode()
 	if n == nil {
 		logrus.Error("Discovery: did not find local node, skipping pass")

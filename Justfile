@@ -8,11 +8,9 @@ ssh_user := env_var_or_default("SSH_USER", env_var("USER"))
 remote_dir := "/tmp"
 
 # Cross-compile, scp, and run on remote host (set AS_USER/AS_PASS to override creds)
-deploy hostname:
+deploy hostname: build
     #!/usr/bin/env bash
     set -euo pipefail
-    echo "==> Building {{binary}}..."
-    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o {{binary}} .
     deploy_config="{{config}}"
     if [[ -n "${AS_USER:-}" || -n "${AS_PASS:-}" ]]; then
         deploy_config="/tmp/.deploy-conf-$$.yaml"
@@ -32,30 +30,43 @@ deploy hostname:
 test:
     #!/usr/bin/env bash
     set -euo pipefail
-    bad=$(gofmt -l .)
-    if [[ -n "$bad" ]]; then
-        echo "gofmt needed on: $bad" >&2
-        exit 1
-    fi
-    go test ./...
+    source scripts/docker-go.sh
+    docker_go -- sh -ec '
+        bad=$(gofmt -l .)
+        if [ -n "$bad" ]; then
+            echo "gofmt needed on: $bad" >&2
+            exit 1
+        fi
+        go test ./...
+    '
 
 # Run locally against a remote Aerospike node (set AS_USER/AS_PASS to override creds)
 run-remote remotenode:
     #!/usr/bin/env bash
     set -euo pipefail
-    run_config="/tmp/testconf-local.yaml"
+    source scripts/docker-go.sh
+    run_config=$(mktemp /tmp/testconf-local.XXXXXXXX)
+    trap 'rm -f "$run_config"' EXIT
     sed 's/aerospikeAddr:.*/aerospikeAddr: {{remotenode}}/' {{config}} > "$run_config"
     if [[ -n "${AS_USER:-}" || -n "${AS_PASS:-}" ]]; then
         [[ -n "${AS_USER:-}" ]] && sed -i'' -e "s|^ *username:.*|  username: $AS_USER|" "$run_config"
         [[ -n "${AS_PASS:-}" ]] && sed -i'' -e "s|^ *password:.*|  password: $AS_PASS|" "$run_config"
     fi
     echo "==> Running against {{remotenode}} (config: $run_config)"
-    go run . -configFile "$run_config"
+    port=$(awk '/^[[:space:]]*listenPort:/ {split($2, a, ":"); print a[length(a)]; exit}' "$run_config" | tr -cd '0-9')
+    docker_go -p "127.0.0.1:$port:$port" -v "$run_config:/tmp/config.yaml:ro" -- go run . -configFile /tmp/config.yaml
 
 # Build only (no deploy)
 build:
-    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o {{binary}} .
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source scripts/docker-go.sh
+    docker_go -e CGO_ENABLED=0 -e GOOS=linux -e GOARCH=amd64 -- go build -ldflags="-s -w" -o {{binary}} .
 
 # ULTIMATE SAFETY TEST: hermetic docker proof the exporter never writes (gen stable), with a negative control proving the test can detect a write
 gen-check:
     ./scripts/gen-stability-test.sh
+
+# Functional tests against a disposable two-namespace Aerospike server
+e2e:
+    bash scripts/e2e/run.sh

@@ -5,7 +5,7 @@
 # generation counter (gen) on every write, so if gen changes after the exporter
 # scans a set, the exporter performed a write — a VERY DANGEROUS bug. This is a
 # property of the scan code path, not of any one cluster, so an ephemeral
-# community-edition node in docker proves it just as well as prod, with no creds
+# enterprise-edition node in docker proves it just as well as prod, with no creds
 # or external host.
 #
 # Seeds 10 canary records, scans them with ALL histogram types enabled
@@ -23,33 +23,33 @@
 # canary / broken aql query), which would otherwise compare equal and false-PASS.
 #
 # Usage: scripts/gen-stability-test.sh        (RUN_SECS=30 to lengthen the scan)
-# Requires: docker, go, curl on PATH. aql runs inside the container.
+# Requires: docker, curl on PATH. aql runs inside the container.
 set -euo pipefail
 
 CANARY_COUNT=10
 RUN_SECS="${RUN_SECS:-20}"
-CONTAINER="ttl-exporter-test-asd"
+CONTAINER="ttl-exporter-test-asd-$$"
 IMAGE="aerospike/aerospike-server-enterprise:latest"
 LOG="/tmp/gen-test-exporter.log"
-BIN="/tmp/gen-test-exporter.bin"
+EXPORTER="ttl-exporter-test-$$"
 METRICS_PORT=9634
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${REPO_ROOT}"
 export AEROSPIKE_HOST="127.0.0.1"
-export AQL="docker exec -i ${CONTAINER} aql"
+TOOLS="ttl-exporter-tools-$$"
+export AQL="docker exec -i ${TOOLS} aql"
 
-exporter_pid=""
+source scripts/docker-go.sh
 cleanup() {
-  [[ -n "${exporter_pid}" ]] && kill "${exporter_pid}" 2>/dev/null || true
+  docker rm -f "$EXPORTER" "$TOOLS" >/dev/null 2>&1 || true
   docker rm -f "${CONTAINER}" >/dev/null 2>&1 || true
-  rm -f "${BIN}" 2>/dev/null || true
 }
 trap cleanup EXIT
 
 # read_gens outputs one "canaryNN=gen" line per record. The caller captures this
-# into an associative array. Exits non-zero if any canary is missing.
+# in a stable order. Exits non-zero if any canary is missing.
 read_gens() {
   local phase="$1" missing=0
   for i in $(seq -w 1 "${CANARY_COUNT}"); do
@@ -68,13 +68,15 @@ read_gens() {
 }
 
 echo "==> starting ${IMAGE} (container ${CONTAINER})..."
-docker rm -f "${CONTAINER}" >/dev/null 2>&1 || true
-docker run -d --name "${CONTAINER}" -p 3000-3002:3000-3002 "${IMAGE}" >/dev/null
+docker run -d --name "${CONTAINER}" -p "127.0.0.1::$METRICS_PORT" "${IMAGE}" >/dev/null
+METRICS_PORT=$(docker port "$CONTAINER" "$METRICS_PORT/tcp" | cut -d: -f2)
+docker run -d --name "$TOOLS" --network "container:$CONTAINER" \
+  --entrypoint sleep aerospike/aerospike-tools:latest infinity >/dev/null
 
 echo "==> waiting for Aerospike to accept client ops..."
 ready=""
 for _ in $(seq 1 90); do
-  if docker exec -i "${CONTAINER}" aql -h 127.0.0.1 -c "show namespaces" >/dev/null 2>&1; then
+  if docker exec -i "${TOOLS}" aql -h 127.0.0.1 -c "show namespaces" >/dev/null 2>&1; then
     ready=1
     break
   fi
@@ -84,8 +86,8 @@ done
 
 # Crank nsup sweep and histogram rebuild to 5s so the TTL histogram is
 # available within seconds of record insertion (defaults are 120s and 3600s).
-docker exec -i "${CONTAINER}" asinfo -v "set-config:context=namespace;id=test;nsup-period=5" >/dev/null
-docker exec -i "${CONTAINER}" asinfo -v "set-config:context=namespace;id=test;nsup-hist-period=5" >/dev/null
+docker exec -i "${TOOLS}" asinfo -v "set-config:context=namespace;id=test;nsup-period=5" >/dev/null
+docker exec -i "${TOOLS}" asinfo -v "set-config:context=namespace;id=test;nsup-hist-period=5" >/dev/null
 
 echo "==> seeding ${CANARY_COUNT} canary records..."
 "${SCRIPT_DIR}/insert.sh" >/dev/null
@@ -95,7 +97,7 @@ echo "==> seeding ${CANARY_COUNT} canary records..."
 echo "==> waiting for nsup to build TTL histogram..."
 hist_ready=""
 for _ in $(seq 1 60); do
-  hist_raw=$(docker exec -i "${CONTAINER}" asinfo -v "histogram:namespace=test;set=myset;type=ttl" 2>/dev/null || true)
+  hist_raw=$(docker exec -i "${TOOLS}" asinfo -v "histogram:namespace=test;set=myset;type=ttl" 2>/dev/null || true)
   if echo "${hist_raw}" | grep -q "bucket-width"; then
     hist_ready=1
     break
@@ -106,30 +108,31 @@ done
 echo "   histogram ready: $(echo "${hist_raw}" | head -c 80)..."
 
 echo "==> reading gen for all ${CANARY_COUNT} canaries (before scan)..."
-declare -A gens_before
-while IFS='=' read -r pk gen; do
-  gens_before["${pk}"]="${gen}"
-done < <(read_gens "before scan")
-echo "   gens before: ${gens_before[*]}"
+gens_before=$(read_gens "before scan")
+echo "   gens before: $gens_before"
 
-echo "==> building exporter..."
-go build -o "${BIN}" .
-"${BIN}" -configFile "${SCRIPT_DIR}/docker-test.yaml" >"${LOG}" 2>&1 &
+echo "==> starting exporter (log: $LOG)..."
+docker_go --name "$EXPORTER" --network "container:$CONTAINER" -- \
+  go run . -configFile scripts/docker-test.yaml >"$LOG" 2>&1 &
 exporter_pid=$!
-echo "==> exporter pid ${exporter_pid} scanning for ${RUN_SECS}s (log: ${LOG})..."
+for attempt in {1..120}; do
+  if curl -sf "http://127.0.0.1:$METRICS_PORT/metrics" >/dev/null; then
+    break
+  fi
+  if ! kill -0 "$exporter_pid" 2>/dev/null || [[ $attempt == 120 ]]; then
+    echo "FAIL: exporter did not become ready" >&2
+    tail -n 20 "$LOG" >&2
+    exit 1
+  fi
+  sleep 1
+done
+echo "==> scanning for ${RUN_SECS}s..."
 sleep 3
-
-if ! kill -0 "${exporter_pid}" 2>/dev/null; then
-  echo "FAIL: exporter exited before scanning. Last log lines:" >&2
-  tail -n 20 "${LOG}" >&2
-  exit 1
-fi
-
 sleep "$(( RUN_SECS > 3 ? RUN_SECS - 3 : 1 ))"
 
 # --- Histogram verification (while exporter is still alive) ---
 echo "==> verifying histogram output at :${METRICS_PORT}/metrics..."
-metrics=$(curl -sf "http://localhost:${METRICS_PORT}/metrics") || {
+metrics=$(curl -sf "http://127.0.0.1:${METRICS_PORT}/metrics") || {
   echo "FAIL: could not scrape /metrics from exporter." >&2
   tail -n 20 "${LOG}" >&2
   exit 1
@@ -158,27 +161,16 @@ echo "==> sample /metrics lines (illustrative output):"
 echo "${metrics}" | grep -E "^aerospike_ttl_"
 
 # --- Stop exporter, check gens ---
-kill "${exporter_pid}" 2>/dev/null || true
-wait "${exporter_pid}" 2>/dev/null || true
-exporter_pid=""
+docker rm -f "$EXPORTER" >/dev/null
+wait "$exporter_pid" || true
 
-echo "==> reading gen for all ${CANARY_COUNT} canaries (after scan)..."
-declare -A gens_after
-while IFS='=' read -r pk gen; do
-  gens_after["${pk}"]="${gen}"
-done < <(read_gens "after scan")
-echo "   gens after: ${gens_after[*]}"
-
-failed=0
-for pk in "${!gens_before[@]}"; do
-  before="${gens_before[${pk}]}"
-  after="${gens_after[${pk}]}"
-  if [[ "${before}" != "${after}" ]]; then
-    echo "FAIL: ${pk} gen changed ${before} -> ${after}. Exporter performed a WRITE. VERY DANGEROUS." >&2
-    failed=1
-  fi
-done
-[[ "${failed}" -eq 0 ]] || exit 1
+gens_after=$(read_gens "after scan")
+echo "   gens after: $gens_after"
+if [[ "$gens_before" != "$gens_after" ]]; then
+  echo "FAIL: canary generations changed during the scan." >&2
+  exit 1
+fi
+canary_gen=$(echo "$gens_after" | sed -n 's/^canary01=//p')
 echo "==> PASS (read-only): all ${CANARY_COUNT} gens unchanged."
 
 # --- Negative control: prove the harness can detect a write ---
@@ -191,9 +183,9 @@ if [[ -z "${control_gen}" ]]; then
   exit 1
 fi
 echo "==> gen after write: ${control_gen}"
-if [[ "${control_gen}" == "${gens_after[canary01]}" ]]; then
-  echo "FAIL: deliberate write did not move gen (${gens_after[canary01]} -> ${control_gen}). The harness CANNOT detect writes; the read-only result is meaningless." >&2
+if [[ "${control_gen}" == "$canary_gen" ]]; then
+  echo "FAIL: deliberate write did not move gen ($canary_gen -> ${control_gen}). The harness CANNOT detect writes; the read-only result is meaningless." >&2
   exit 1
 fi
 
-echo "PASS: exporter is read-only (all ${CANARY_COUNT} gens unchanged) AND produced all histogram types AND the harness proved it can detect a write (canary01 gen ${gens_after[canary01]} -> ${control_gen})."
+echo "PASS: exporter is read-only (all ${CANARY_COUNT} gens unchanged) AND produced all histogram types AND the harness proved it can detect a write (canary01 gen $canary_gen -> ${control_gen})."

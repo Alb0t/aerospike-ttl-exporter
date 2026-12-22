@@ -1,18 +1,35 @@
 name: Release
 
 on:
+  pull_request:
   push:
     branches: [master]
 
 concurrency:
-  group: release-master
+  group: release-${{ github.ref }}
   queue: max
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - run: go test ./...
+      - run: bash scripts/e2e/run.sh
+      - run: bash scripts/gen-stability-test.sh
+
   release:
+    needs: tests
+    if: github.event_name == 'push'
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -22,8 +39,6 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
-
-      - run: go test ./...
 
       - name: Tag the tested commit
         run: |

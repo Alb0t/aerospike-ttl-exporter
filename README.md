@@ -395,10 +395,22 @@ The exporter only **scans** Aerospike — it never writes. Record size is read w
 
 ```bash
 just test        # unit tests: bucket resolvers, gauges, discovery, config decode
-just gen-check   # e2e read-only proof (hermetic; needs docker + go on PATH)
+just e2e         # metric correctness, discovery, recovery and shutdown
+just gen-check   # e2e read-only proof (requires curl)
 ```
 
-`just test` runs `go test ./...`. `just gen-check` runs the read-only safety test — it spins up a throwaway Aerospike in Docker and tears it down. Both need `docker` + `go` on PATH.
+All recipes run Go in Docker and share module and build caches in Docker volumes.
+`just test` checks formatting and runs the unit tests. Both E2E recipes create
+disposable Aerospike instances and remove them on exit.
+
+`just e2e` checks histogram buckets, byte weighting, medians, TTL gauges and
+non-expiring records against the first complete static scan. Discovery tests
+cover two namespaces, per-set overrides, disabled metrics, live set creation and removal of the last setless record.
+A cold database restart clears the old set metadata. The test checks that the
+same exporter keeps serving the last successful results during the outage,
+drops vanished sets and scans new records after recovery. It also checks clean
+shutdown on SIGINT and SIGTERM. `just gen-check` independently runs the
+read-only safety test described above.
 
 ### Other `just` recipes
 
@@ -408,12 +420,12 @@ just deploy <hostname>        # build, scp, and run on a remote host
 just run-remote <hostname>    # run locally against a remote Aerospike node
 ```
 
-Set `AS_USER`/`AS_PASS` env vars to override Aerospike credentials for `deploy` and `run-remote`.
+Both `deploy` and `run-remote` read `testconf.yaml`. Docker publishes the configured metrics port on localhost for `run-remote`. Set `AS_USER`/`AS_PASS` env vars to override Aerospike credentials for `deploy` and `run-remote`.
 
 ## Publishing a release
 
-Every push to `master`, including a pull request merge, runs the Go tests.
-If they pass, the workflow increments the highest stable tag's patch version
+Pull requests and pushes to `master` run unit tests and both E2E checks.
+After all checks pass on a push to `master`, the workflow increments the highest stable tag's patch version
 (for example, `v5.4.0` becomes `v5.4.1`) and tags the pushed commit.
 If publication fails, rerun the failed workflow to reuse that tag.
 
